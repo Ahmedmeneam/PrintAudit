@@ -1,0 +1,17 @@
+<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#152036"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/icon-192.png"><title>PrintAudit</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%96%A8%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<style>body{display:grid;grid-template-columns:minmax(0,400px);justify-content:center;align-content:center;min-height:100vh;padding:70px 14px 20px;background:radial-gradient(circle at 18% 22%,#22b8d655 0 12%,transparent 34%),radial-gradient(circle at 84% 30%,#e0468a44 0 10%,transparent 32%),radial-gradient(circle at 55% 90%,#f2b63240 0 10%,transparent 34%),var(--side)}form{width:100%;margin:0;display:grid;gap:14px;text-align:center;padding:32px 26px;border-top:6px solid var(--accent);animation:up .5s both}form .logo{width:80px;height:80px;margin:0 auto;border-radius:22px;background:var(--panel2);cursor:default;overflow:hidden;animation:pop .6s both}
+form input{width:100%;padding:11px 14px;min-width:0}.pwrow,#rec,form{min-width:0}.pwrow button{flex:none}[hidden]{display:none!important}.topl{position:fixed;top:12px;inset-inline-end:14px;display:flex;gap:8px}#sw{padding:6px}body:before,body:after{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1}body{isolation:isolate}
+body:before{background:var(--art,none) center/cover no-repeat}
+body.has-logo:before{inset:-12vmax;filter:blur(7vmax) saturate(1.8);opacity:.75;animation:drift 18s ease-in-out infinite alternate}
+body.has-bg:before{animation:drift 24s ease-in-out infinite alternate}@keyframes drift{to{transform:scale(1.07)}}
+body.has-bg:after{background:radial-gradient(circle,#0b112033 20%,#0b1120b0)}
+form{position:relative;background:color-mix(in srgb,var(--panel) 80%,transparent);backdrop-filter:blur(16px);box-shadow:0 30px 80px #0007}
+</style>
+<div class="topl"><button id="lang"></button><button id="theme"></button></div>
+<form id="f" class="panel"><img id="logo" class="logo" hidden alt=""><div id="logoPh" class="logo"><svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 8V4h10v4"/><rect x="4" y="8" width="16" height="9" rx="2"/><path d="M7 14h10v6H7z"/><circle cx="17" cy="11.5" r=".7" fill="currentColor"/></svg></div><h1 id="brand" style="cursor:default"></h1>
+<div id="login" class="pwrow"><input id="pw" type="password" autofocus autocomplete="current-password"><button id="eye" type="button"></button></div>
+<div id="rec" hidden style="display:grid;gap:12px"><input id="key" autocomplete="off"><input id="np" type="password" autocomplete="new-password"></div>
+<div id="err" class="muted" style="min-height:1.3em"></div><button id="go" class="primary"></button><a id="sw" class="muted" style="cursor:pointer"></a></form>
+<script src="/app.js"></script></html>
