@@ -1,7 +1,8 @@
 # PrintAudit
 
-أداة لمراقبة وتدقيق الطباعة مبنية بلغة Go وواجهة ويب خفيفة.
+برنامج لمراقبة وتدقيق الملفات والعمليات بلغة Go، ومعاه واجهة ويب وملف تثبيت (`setup.nsi`).
 
-## تحميل البرنامج
+## التحميل
 
-[تحميل أحدث نسخة (PrintAudit-Setup.exe)](https://github.com/Ahmedmeneam/PrintAudit/releases/latest)
+- [تحميل أحدث نسخة (PrintAudit-Setup.exe)](https://github.com/Ahmedmeneam/PrintAudit/releases/latest)
+- [كل الإصدارات](https://github.com/Ahmedmeneam/PrintAudit/releases)
