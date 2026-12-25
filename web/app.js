@@ -108,16 +108,20 @@ en: [
 ]};
 let sound = (document.cookie.match(/pa-sound=(\w+)/)||[0,localStorage.getItem("pa-sound")])[1] !== "off";
 if ($("f")) { // ---------- login page
-let rec = false, doneKey = false; const mobileLogin=location.protocol==="https:"; if(mobileLogin){$("sw").hidden=true;$("pw").autocomplete="off";}
+const L2 = (ar, en) => LANG === "ar" ? ar : en;
+let rec = false, doneKey = false; const mobileLogin=location.protocol==="https:"; let pairing = false;
 if (location.hostname === "localhost" && !sessionStorage.getItem("pa-max")) { sessionStorage.setItem("pa-max", "1"); try { moveTo(0, 0); resizeTo(screen.availWidth, screen.availHeight) } catch (_) { } } // open filling the screen
-const texts = () => { $("eye").textContent = t($("pw").type === "password" ? "show" : "hide"); $("pw").placeholder = mobileLogin?(LANG==="ar"?"كود الدخول الخاص بالموبايل":"Phone access code"):t("pass"); $("key").placeholder = t("recKey"); $("np").placeholder = t("np10"); $("go").textContent = doneKey ? t("cont") : rec ? t("doReset") : t("login"); $("sw").textContent = rec ? t("back") : t("forgot") };
+const texts = () => { $("eye").textContent = t($("pw").type === "password" ? "show" : "hide"); $("pw").placeholder = !mobileLogin ? t("pass") : pairing ? L2("كود الربط من كمبيوتر المدير","Pairing code from the manager PC") : L2("باسورد الموبايل","Phone password"); $("p1").placeholder = L2("باسورد جديد (6 على الأقل)","New password (6+)"); $("p2").placeholder = L2("اكتب الباسورد تاني","Repeat the password"); $("key").placeholder = t("recKey"); $("np").placeholder = t("np10"); $("go").textContent = doneKey ? t("cont") : rec ? t("doReset") : t("login"); $("sw").textContent = mobileLogin ? (pairing ? L2("عندي باسورد بالفعل","I already have a password") : L2("معايا كود جديد","I have a new code")) : rec ? t("back") : t("forgot") };
+const pairMode = on => { pairing = on; $("setpw").hidden = !on; $("pw").value = ""; $("err").textContent = on ? "" : L2("نسيت الباسورد؟ اطلب من المدير كود جديد.","Forgot it? Ask the manager for a new code."); texts() };
 onLang = texts; texts(); loadBrand();
+if (mobileLogin) api("/api/login").then(r => pairMode(!(r.ok && r.j.paired)));
 $("eye").onclick = e => { e.preventDefault(); $("pw").type = $("pw").type === "password" ? "text" : "password"; texts() };
-$("sw").onclick = () => { rec = !rec; $("login").hidden = rec; $("rec").hidden = !rec; $("err").textContent = ""; texts() };
+$("sw").onclick = () => { if (mobileLogin) return pairMode(!pairing); rec = !rec; $("login").hidden = rec; $("rec").hidden = !rec; $("err").textContent = ""; texts() };
 $("f").onsubmit = async e => {
 e.preventDefault(); if (doneKey) { location.href = "/"; return }
-const r = await api("/api/login", rec ? { key: $("key").value, new: $("np").value } : { password: $("pw").value });
-if (!r.ok) { $("err").textContent = mobileLogin && ["phone_code","phone_bound"].includes(r.j.error) ? (LANG==="ar"?"الكود غير صالح لهذا المتصفح. اطلب كودًا من المدير.":"Invalid code for this browser. Ask the manager for a code.") : err(r.j.error); return }
+if (pairing && ($("p1").value.length < 6 || $("p1").value !== $("p2").value)) { $("err").textContent = L2("الباسورد لازم 6 على الأقل ويكون متطابق في الخانتين.", "Use 6+ characters and type it the same twice."); return }
+const r = await api("/api/login", rec ? { key: $("key").value, new: $("np").value } : pairing ? { password: $("pw").value, new: $("p1").value } : { password: $("pw").value });
+if (!r.ok) { $("err").textContent = mobileLogin && ["phone_code","phone_bound"].includes(r.j.error) ? (pairing ? L2("الكود غير صالح. اطلب كود جديد من المدير.","Invalid code. Ask the manager for a new one.") : L2("الباسورد غلط، أو المدير أنهى الربط.","Wrong password, or the manager ended the pairing.")) : err(r.j.error); return }
 sessionStorage.setItem("pa-live", "1"); // lasts only while this window stays open
 if (r.j.newKey) { doneKey = true; $("rec").hidden = true; $("err").textContent = t("keepKey") + r.j.newKey; $("err").style.userSelect = "all"; texts() } else location.href = "/";
 };
@@ -146,6 +150,8 @@ const labels = () => { paintSound(); document.querySelectorAll("#tabs button").f
 onLang = () => { labels(); UI.dash = null; sig = {}; if (D) { if(allow("settings"))api("/api/settings", { Lang: LANG }); refresh(true) } };
 labels(); loadBrand();
 $("dash").replaceChildren(...[1, 2, 3].map(() => el("div", null, { class: "skeleton" })));
+$("more").onclick = e => { e.stopPropagation(); $("more").setAttribute("aria-expanded", String($("more").parentNode.classList.toggle("open"))) };
+document.addEventListener("click", e => { if (!e.target.closest(".tools")) { $("more").parentNode.classList.remove("open"); $("more").setAttribute("aria-expanded", "false") } });
 $("out").onclick = async () => { await api("/api/logout", {}); location.href = "/login" };
 document.querySelectorAll("#tabs button").forEach((b, i) => b.onclick = () => {
 view = TABS[i]; document.querySelectorAll("#tabs button").forEach(x => x.classList.toggle("on", x === b)); $("pageTitle").textContent = t(view);
@@ -168,8 +174,10 @@ const base = p => (p || "").split(/[\\/]/).pop();
 const hue = s => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return h };
 const extOf = p => { const m = /\.([^.\\/]{1,5})$/.exec(p || ""); return m ? m[1].toUpperCase() : "FILE" };
 const openModal = node => { const o = el("div", null, { class: "modal", tabindex: "-1" }), b = el("div", null, { class: "panel enter", role: "dialog" }); const close = () => o.remove(); o.onclick = e => { if (e.target === o) close() }; o.onkeydown = e => { if (e.key === "Escape") close() }; b.append(node); o.append(b); document.body.append(o); o.focus(); return close };
+const pvState = e => e.HasThumb ? "ok" : e.Folder || !e.PreviewKey || e.Kind === "delete" || !/\.(png|jpe?g|gif|tiff?|pdf|psd|psb|cdr)$/i.test(e.Path) ? "none" : Date.now() / 1000 - e.Received < 180 ? "wait" : "none";
 function previewEl(e) {
 let n;
+if (pvState(e) === "wait") { n = el("div", L("جاري…", "Loading…"), { class: "tile pv-wait" }); n.title = L("الصورة جاري تجهيزها", "Preview is being prepared"); n.onclick = () => viewer(e); return n }
 if (e.HasThumb) n = el("img", null, { class: "thumb", loading: "lazy", alt: "", src: "/api/thumb?id=" + e.ID });
 else { const x = extOf(e.Path); n = el("div", x, { class: "tile" }); n.style.setProperty("--h", hue(x)); n.style.cursor = "pointer"; if(["PNG","JPG","JPEG","TIF","TIFF","PDF"].includes(x)&&!e.Folder&&allow("previews"))n.title=L("المعاينة قيد التجهيز أو غير متاحة","Preview pending or unavailable") }
 n.onclick = () => viewer(e); return n;
@@ -221,7 +229,7 @@ if (lastSeen === null) lastSeen = newest; else if (newest > lastSeen) { if (soun
 updateBell();
 if (view === "dash") updateDash();
 else if (view === "devices") { const sg = JSON.stringify([D.devices.map(d => [d.ID, d.Name, d.Color, d.State, d.Code, d.CodeExp, d.Online,d.AgentVersion,d.QueueBatches,d.PreviewBatches]), D.readonly]); if (force || sg !== sig.dev && !busy()) { sig.dev = sg; renderDevices() } tick() }
-else if (view === "settings" && force) renderSettings();
+else if (view === "settings") { if (force) renderSettings(); else if (D.local && syncPhones) syncPhones(); }
 else if (view === "help" && force) renderHelp();
 } finally {refreshing--}
 }
@@ -263,7 +271,7 @@ const list = u.list = el("div", null, { class: "panel enter" }), tb = el("table"
 ["preview", "op", "file", "device", "source", "certainty", "time"].forEach(h => th.append(el("th", t(h)))); head.append(th);
 u.body = el("tbody"); tb.append(head, u.body); u.none = el("p", t("noEv"), { class: "muted none" });
 const w = el("div", null, { class: "wrap" }); w.append(tb); list.append(w, u.none);
-root.replaceChildren(hero, f, empty, list);hero.style.display=allow("dashboard")?"":"none";list.style.display=allow("operations")?"":"none";f.style.display=allow("operations")&&(allow("filter")||allow("export"))?"":"none";if(!allow("filter")){top.hidden=true;u.devs.hidden=true;kinds.hidden=true;end.children[0].hidden=true;end.children[1].hidden=true}if(!allow("export"))end.lastElementChild.hidden=true;
+root.replaceChildren(hero, f, empty, list);hero.style.display=allow("dashboard")?"":"none";list.style.display=allow("operations")?"":"none";f.style.display=allow("operations")&&(allow("filter")||allow("export"))?"":"none";if(!allow("filter")){top.hidden=true;u.devs.hidden=true;kinds.hidden=true;end.children[0].hidden=true;end.children[1].hidden=true}if(!allow("export"))end.lastElementChild.hidden=true;else if(!allow("filter"))fb.classList.add("open");
 }
 function drawChart(u) {
 const hours = D.stats.hours, max = Math.max(1, ...hours);
@@ -276,7 +284,7 @@ pv.append(previewEl(e)); pv.firstChild.onclick = null; k.append(chip(e.Kind));
 const name = btn(base(e.Path) || e.Path, "fname", ev => { ev.stopPropagation(); history(e) }); name.title = t("history");
 const detailPath=el("small");detailPath.append(pathNode(e.Path,e.OldPath));path.append(name,detailPath);
 tr.style.setProperty("--k", D.colors[e.Kind]); tr.onclick = () => viewer(e); tr.onkeydown = ev => { if (ev.key === "Enter" && ev.target === tr) viewer(e) };
-tr.append(pv, k, path, dv, src, c, tm); tr._r = { tm, src, c, dv, pv, hasThumb:e.HasThumb }; return tr;
+tr.append(pv, k, path, dv, src, c, tm); tr._r = { tm, src, c, dv, pv, state: pvState(e) }; return tr;
 }
 const history = e => { if(!allow("filter"))return; filters.q = base(e.Path); if (UI.dash) UI.dash.q.value = filters.q; refresh(true) };
 function updateDash() {
@@ -302,21 +310,44 @@ let tr = u.rows.get(e.ID);
 if (!tr) { tr = makeRow(e); if (u.loaded) tr.classList.add("fresh"); u.rows.set(e.ID, tr) }
 const R = tr._r, d = shown.get(e.Device), tm = rel(e.Time), sn = srcText(e), ce = certText(e);
 if (R.tm.textContent !== tm) { R.tm.textContent = tm; R.tm.title = fmt(e.Time) } if (R.src.textContent !== sn) R.src.textContent = sn; if (R.c.textContent !== ce) R.c.textContent = ce;
-if (R.hasThumb!==e.HasThumb) {R.hasThumb=e.HasThumb; R.pv.replaceChildren(previewEl(e));R.pv.firstChild.onclick=null} tr.onclick=()=>viewer(e);tr.onkeydown=ev=>{if(ev.key==="Enter"&&ev.target===tr)viewer(e)};
+if (R.state !== pvState(e)) {R.state = pvState(e); R.pv.replaceChildren(previewEl(e));R.pv.firstChild.onclick=null} tr.onclick=()=>viewer(e);tr.onkeydown=ev=>{if(ev.key==="Enter"&&ev.target===tr)viewer(e)};
       if (R.dv.textContent !== d.Name) { R.dv.textContent = d.Name; dotted(R.dv, d.Color) }
 const ref = pr ? pr.nextSibling : u.body.firstChild; if (tr !== ref) u.body.insertBefore(tr, ref); pr = tr;
 }
 u.none.hidden = evs.length > 0; u.loaded = true;
 }
 async function act(body, ok) { const r = await api("/api/devices", body); if (r.ok) { if (ok) flash(ok); refresh(true) } else flash(err(r.j.error), true) }
+function stressModal() {
+const box = el("div", null, { class: "viewer" }), out = el("div"), rate = el("select"), secs = el("select");
+for (const v of [2, 5, 10, 20]) rate.append(el("option", v + L(" ملف/ثانية لكل جهاز", " files/s per device"), { value: v }));
+rate.value = "10";
+for (const v of [30, 60, 120]) secs.append(el("option", v + L(" ثانية", " seconds"), { value: v }));
+secs.value = "60";
+const go = el("button", L("ابدأ الاختبار", "Start test"), { class: "primary", type: "button" });
+go.onclick = async () => { const r = await api("/api/stress", { Rate: +rate.value, Seconds: +secs.value }); if (!r.ok) flash(L("تعذر بدء الاختبار", "Could not start"), true) };
+box.append(el("h2", L("اختبار الضغط", "Stress test")), el("p", L("كل جهاز متصل يعمل ملفات JPG وTIFF تجريبية داخل الفولدر المراقب، وتتمسح تلقائيًا بعد 4 دقائق. لا تظهر في سجل العمليات ولا ترسل تنبيهات. البداية خلال 20 ثانية. يحتاج مساحة فارغة: حوالي 1.5 ميجا × عدد الملفات.", "Each connected device creates test JPG and TIFF files in its watched folder, removed after 4 minutes. They never enter the log or send alerts. Starts within 20 s. Needs free space: about 1.5 MB × number of files."), { class: "muted" }), rate, secs, go, out);
+const close = openModal(box);
+const poll = async () => {
+if (!box.isConnected) return;
+const r = await api("/api/stress");
+if (r.ok && r.j.run) {
+const d = r.j.devices || [], sum = k => d.reduce((a, v) => a + v[k], 0), done = d.length > 0 && d.every(v => v.Done);
+const head = el("p", (done ? L("✔ كل الملفات وصلت بصورها. ", "✔ Everything arrived with previews. ") : r.j.elapsed > r.j.seconds + 180 ? L("✖ انتهى الوقت ولسه فيه ناقص. ", "✖ Time is up and some are missing. ") : L("شغال… ", "Running… ")) + L("المدير استقبل ", "Manager received ") + sum("Events") + "/" + sum("Created") + L("، صور ", ", previews ") + sum("Pics") + L("، بمعدل ", ", at ") + r.j.perSecond.toFixed(1) + L(" عملية/ثانية (", " ops/s (") + r.j.elapsed + "s)");
+out.replaceChildren(head, ...d.map(v => el("p", v.Name + ": " + (v.Created ? L("عمل ", "created ") + v.Created + L(" · وصل ", " · received ") + v.Events + L(" · صور ", " · previews ") + v.Pics + (v.Done ? " ✔" : "") : r.j.elapsed > 40 ? L("لم يستجب (تأكد إنه متصل ومحدّث)", "no answer (check it is online and updated)") : L("في انتظار البدء…", "waiting…")))));
+}
+setTimeout(poll, 1000);
+};
+poll();
+}
 function renderDevices() {
 const root = $("devices"); root.replaceChildren();
+if (D.local) { const b = el("button", L("📊 اختبار الضغط", "📊 Stress test"), { type: "button" }); b.onclick = stressModal; root.append(b) }
 if (allow("device_add")) {
 const add = el("div", null, { class: "panel enter" }), name = el("input", null, { maxlength: 80 }), col = el("input", null, { type: "color" });
 col.value = PALETTE[D.devices.length % PALETTE.length];
 const go = el("button", t("addBtn"), { class: "primary" }); go.onclick = () => act({ Action: "add", Name: name.value, Color: col.value }, t("added"));
 const r = el("div", null, { class: "row" }); r.append(lab(t("devName"), name), lab(t("color"), col), go);
-const addr = (D.lan.find(i => !i.startsWith("100.")) || D.lan[0] || "IP") + ":8080";
+const addr = ((D.lan || []).find(i => !i.startsWith("100.")) || (D.lan || [])[0] || "IP") + ":8080";
 add.append(el("h2", t("addDev")), r, el("p", t("addHint").replace("%A", addr), { class: "muted" })); root.append(add);
 }
 for (const d of D.devices) {
@@ -360,12 +391,32 @@ for (const e of s.log) { const tr = el("tr", null, { class: "ev" }); tr.style.se
 const w = el("div", null, { class: "wrap" }); w.append(tb); p.append(el("h2", t("secTitle")), ib, w); root.replaceChildren(p);
 }
 const PHONE_PERMS=[["dashboard","مشاهدة لوحة المراقبة","Dashboard"],["operations","مشاهدة العمليات","Operations"],["previews","معاينات الملفات","Previews"],["filter","البحث والفلترة","Search and filters"],["export","تصدير CSV","CSV export"],["device_add","إضافة أجهزة الطباعة","Add printing devices"],["device_edit","تعديل أجهزة الطباعة","Edit printing devices"],["device_remove","حذف أجهزة الطباعة","Remove printing devices"],["settings","تغيير الإعدادات","Change settings"],["notifications","إدارة الإشعارات","Manage alerts"],["telegram","إدارة Telegram","Manage Telegram"],["purge","حذف سجلات العمليات","Delete logs"],["password","تغيير كلمة السر الرئيسية (تتطلب الحالية)","Change manager password (current required)"],["security","مشاهدة سجل الأمان","Security log"]];
+const openPhones=new Set();let syncPhones=null;
 async function renderPhones(root){
 const r=await api("/api/phones");if(!r.ok)return;const d=r.j, title=el("h2",L("إدارة أجهزة الموبايل وصلاحياتها","Mobile devices and permissions"));
 const limit=el("input",null,{type:"number",min:0,max:100});limit.value=d.limit;const name=el("input",null,{maxlength:80,placeholder:L("اسم الموبايل","Phone name")});const row=(...kids)=>{const a=el("div",null,{class:"row"});a.append(...kids);return a};
-const msg=el("div",null,{class:"muted"});const change=async b=>{const res=await api("/api/phones",b);if(!res.ok){flash(L("تعذر الحفظ: راجع الحد الأقصى والبيانات.","Unable to save; check limit and details."),true);return;}await renderPhones(root);if(res.j.code){const box=el("div",null,{class:"viewer"});box.append(el("h2",L("كود دخول الموبايل","Phone access code")),el("p",L("احتفظ بالكود بسرية. أدخله على الموبايل في كل تسجيل دخول. يرتبط بأول متصفح يستخدمه.","Keep this code private. Enter it at each login. It binds to the first browser that uses it.")),el("code",res.j.code,{class:"phone-code addr"}),btn(L("نسخ الكود","Copy code"),"",()=>navigator.clipboard.writeText(res.j.code).catch(()=>{})));openModal(box);}else flash(t("saved"));};
-root.replaceChildren(title,el("p",L("أنشئ كودًا لكل موبايل من هنا. الصلاحيات مستقلة، والحد 0 يعني حتى 100 جهاز. إعادة ضبط المصنع وإدارة الموبايلات من السيرفر فقط.","Create a code for each phone. Permissions are independent; 0 allows up to 100. Factory reset and phone administration are desktop-only."),{class:"muted"}),row(lab(L("الحد الأقصى للموبايلات","Phone limit"),limit),btn(t("save"),"",()=>change({Action:"limit",Limit:+limit.value}))),el("p",L("المسجلة: ","Registered: ")+d.phones.length+" · "+L("المتصلة: ","Online: ")+d.phones.filter(x=>x.Online).length),row(name,btn(L("إضافة موبايل وإصدار كود","Add phone and issue code"),"primary",()=>change({Action:"add",Name:name.value}))),msg);
-for(const p of d.phones){const entry=el("details",null,{class:"phone-entry"}), label=el("summary",p.Name+" · "+(p.Allowed?(p.Online?L("متصل","Online"):p.Paired?L("غير متصل","Offline"):L("بانتظار الربط","Awaiting pairing")):L("محظور","Blocked")));const nm=el("input",null,{maxlength:80});nm.value=p.Name;const en=el("input",null,{type:"checkbox"});en.checked=p.Allowed;const enabled=el("label",null,{class:"row"});enabled.append(en,L("السماح بالدخول","Allow access"));const grid=el("div",null,{class:"phone-perms"}),checks={};for(const [k,ar,eng] of PHONE_PERMS){const c=el("input",null,{type:"checkbox"});c.checked=!!p.Permissions?.[k];checks[k]=c;const l=el("label",null,{class:"row"});l.append(c,L(ar,eng));grid.append(l)}entry.append(label,row(lab(t("name"),nm),enabled),grid,row(btn(t("save"),"primary",()=>change({Action:"edit",ID:p.ID,Name:nm.value,Allowed:en.checked,Permissions:Object.fromEntries(Object.entries(checks).map(([k,c])=>[k,c.checked]))})),btn(L("إلغاء الجلسة وإصدار كود جديد","Revoke and renew code"),"",async()=>{if(await ask(L("سيتم إلغاء الكود والجلسة السابقة. متأكد؟","Revoke old code and session?")))change({Action:"renew",ID:p.ID})}),btn(L("حذف الموبايل","Remove phone"),"bad",async()=>{if(await ask(t("confirmRm")))change({Action:"remove",ID:p.ID})})));root.append(entry)}
+const msg=el("div",null,{class:"muted"});const change=async b=>{const res=await api("/api/phones",b);if(!res.ok){flash(L("تعذر الحفظ: راجع الحد الأقصى والبيانات.","Unable to save; check limit and details."),true);return;}await renderPhones(root);if(res.j.code){const box=el("div",null,{class:"viewer"});box.append(el("h2",L("كود دخول الموبايل","Phone access code")),el("p",L("كود لمرة واحدة. أدخله على الموبايل واختار باسورد، وبعدها الدخول بالباسورد فقط.","One-time code. Enter it on the phone and choose a password; after that only the password is needed.")),el("code",res.j.code,{class:"phone-code addr"}),btn(L("نسخ الكود","Copy code"),"",()=>navigator.clipboard.writeText(res.j.code).catch(()=>{})));openModal(box);}else flash(t("saved"));};
+root.replaceChildren(title,el("p",L("أنشئ كودًا لكل موبايل من هنا؛ يُستخدم مرة واحدة وبعدها يدخل الموبايل بالباسورد. الصلاحيات مستقلة، والحد 0 يعني حتى 100 جهاز. إعادة ضبط المصنع وإدارة الموبايلات من السيرفر فقط.","Create a code for each phone. Permissions are independent; 0 allows up to 100. Factory reset and phone administration are desktop-only."),{class:"muted"}),row(lab(L("الحد الأقصى للموبايلات","Phone limit"),limit),btn(t("save"),"",()=>change({Action:"limit",Limit:+limit.value}))),el("p",L("المسجلة: ","Registered: ")+d.phones.length+" · "+L("المتصلة: ","Online: ")+d.phones.filter(x=>x.Online).length),row(name,btn(L("إضافة موبايل وإصدار كود","Add phone and issue code"),"primary",()=>change({Action:"add",Name:name.value}))),msg);
+const state=p=>p.Name+" · "+(p.Allowed?(p.Online?L("متصل","Online"):p.Paired?L("غير متصل","Offline"):L("بانتظار الربط","Awaiting pairing")):L("محظور","Blocked"));
+const count=x=>L("المسجلة: ","Registered: ")+x.length+" · "+L("المتصلة: ","Online: ")+x.filter(v=>v.Online).length;
+const total=[...root.children].find(n=>n.tagName==="P"&&!n.classList.contains("muted")), labels=new Map();
+for(const p of d.phones){
+const entry=el("details",null,{class:"phone-entry"}), label=el("summary",state(p));labels.set(p.ID,label);
+entry.open=openPhones.has(p.ID);entry.ontoggle=()=>entry.open?openPhones.add(p.ID):openPhones.delete(p.ID);
+const nm=el("input",null,{maxlength:80});nm.value=p.Name;
+const sw=(text,on)=>{const c=el("input",null,{type:"checkbox"}),l=el("label",null,{class:"perm"});c.checked=on;l.append(el("span",text),c);return [c,l]};
+const [en,enabled]=sw(L("السماح بالدخول","Allow access"),p.Allowed);
+const grid=el("div",null,{class:"phone-perms"}),checks={};
+let chain=Promise.resolve();
+// Every change is saved at once, so a permission can never be left switched on but unsaved.
+const save=()=>{const body={Action:"edit",ID:p.ID,Name:nm.value.trim()||p.Name,Allowed:en.checked,Permissions:Object.fromEntries(Object.entries(checks).map(([k,c])=>[k,c.checked]))};
+chain=chain.then(async()=>{const res=await api("/api/phones",body);if(!res.ok){flash(L("تعذر الحفظ. حاول مرة أخرى.","Not saved. Try again."),true);await renderPhones(root);return}
+Object.assign(p,{Name:body.Name,Allowed:body.Allowed,Permissions:body.Permissions});label.textContent=state(p);flash(t("saved"))}).catch(()=>flash(L("تعذر الحفظ. حاول مرة أخرى.","Not saved. Try again."),true))};
+for(const [k,ar,eng] of PHONE_PERMS){const [c,l]=sw(L(ar,eng),!!p.Permissions?.[k]);checks[k]=c;c.onchange=save;grid.append(l)}
+en.onchange=nm.onchange=save;
+entry.append(label,row(lab(t("name"),nm)),enabled,el("p",L("أي تغيير يتحفظ تلقائيًا ويظهر على الموبايل خلال ثوانٍ.","Changes save automatically and reach the phone within seconds."),{class:"muted"}),grid,row(btn(L("إلغاء الجلسة وإصدار كود جديد","Revoke and renew code"),"",async()=>{if(await ask(L("سيتم إلغاء الكود والجلسة السابقة. متأكد؟","Revoke old code and session?")))change({Action:"renew",ID:p.ID})}),btn(L("حذف الموبايل","Remove phone"),"bad",async()=>{if(await ask(t("confirmRm")))change({Action:"remove",ID:p.ID})})));
+root.append(entry)}
+syncPhones=async()=>{const r=await api("/api/phones");if(!r.ok)return;for(const p of r.j.phones){const l=labels.get(p.ID);if(l)l.textContent=state(p)}if(total)total.textContent=count(r.j.phones)};
 }
 function renderSettings() {
 const root = $("settings"), cs = {}, ckW = {}, ckT = {}, chk = (x, on) => { const i = el("input", null, { type: "checkbox" }), l = el("label"); i.checked = on; l.style.cssText = "display:flex;align-items:center;gap:8px;font-size:14px;color:var(--text)"; l.append(i, x); return [i, l] };
@@ -388,12 +439,12 @@ const card = (title, ...kids) => { const p = el("div", null, { class: "panel ent
 const note = x => el("p", x, { class: "muted" }), steps = xs => { const o = el("ol", null, { class: "steps" }); xs.forEach(x => o.append(el("li", x))); return o };
 const row = (...kids) => { const r = el("div", null, { class: "row" }); r.append(...kids); return r };
 const address = u => row(el("code", u, { class: "addr" }), btn(L("نسخ", "Copy"), "", () => { navigator.clipboard.writeText(u); flash(L("تم النسخ", "Copied")) }));
-const rank = i => i.startsWith("192.168.56.") ? 3 : i.startsWith("192.168.") ? 0 : i.startsWith("10.") ? 1 : 2, priv = D.lan.filter(i => !i.startsWith("100.") && !i.startsWith("169.254.")).sort((a, b) => rank(a) - rank(b)).slice(0, 1), ts = D.tailscale ? [D.tailscale] : [];
+const rank = i => i.startsWith("192.168.56.") ? 3 : i.startsWith("192.168.") ? 0 : i.startsWith("10.") ? 1 : 2, priv = (D.lan || []).filter(i => !i.startsWith("100.") && !i.startsWith("169.254.")).sort((a, b) => rank(a) - rank(b)).slice(0, 1), ts = D.tailscale ? [D.tailscale] : [];
 const wifi = card(L("١) من نفس المكان (نفس الواي فاي)", "1) Same place, same Wi-Fi"),
-steps([L("وصّل الموبايل بنفس شبكة كمبيوتر المدير.", "Connect the phone to the manager PC's network."), L("افتح المتصفح (Chrome أو Safari) واكتب العنوان التالي كما هو.", "Open Chrome or Safari and type this address exactly."), L("سيظهر تحذير أمان أول مرة: اضغط «خيارات متقدمة» ثم «المتابعة».", "A warning shows the first time: tap Advanced, then continue."), L("أدخل كود الموبايل الذي أنشأه المدير، ثم أضف البرنامج للشاشة الرئيسية.", "Enter the access code issued by the manager, then use Add to Home screen.")]),
+steps([L("وصّل الموبايل بنفس شبكة كمبيوتر المدير.", "Connect the phone to the manager PC's network."), L("افتح المتصفح (Chrome أو Safari) واكتب العنوان التالي كما هو.", "Open Chrome or Safari and type this address exactly."), L("سيظهر تحذير أمان أول مرة: اضغط «خيارات متقدمة» ثم «المتابعة».", "A warning shows the first time: tap Advanced, then continue."), L("أول مرة أدخل كود الربط من المدير واختار باسورد، وبعدها الدخول بالباسورد فقط.", "The first time, enter the pairing code and choose a password; later only the password is needed.")]),
 ...(priv.length ? priv.map(i => address("https://" + i + ":8080")) : [note(t("phoneNone"))]));
 const tailText=el("code",ts.length?"https://"+ts[0]+":8080":L("جاري البحث عن Tailscale…","Looking for Tailscale…"),{class:"addr",id:"tsAddress",dir:"ltr"});
-const away = card(L("٢) من أي مكان (Tailscale)", "2) From anywhere (Tailscale)"), steps([L("ثبّت Tailscale على كمبيوتر المدير وسجّل دخول.","Install Tailscale on the manager PC and sign in."),L("وصّل الموبايل بالشبكة المصرح بها في Tailscale.","Connect the phone to the authorized tailnet."),L("افتح العنوان التالي وأدخل كود الموبايل.","Open the address below and enter the phone access code.")]),row(tailText,btn(L("نسخ","Copy"),"",()=>{if(D.tailscale)navigator.clipboard.writeText("https://"+D.tailscale+":8080").then(()=>flash(L("تم النسخ","Copied"))).catch(()=>flash(L("انسخ العنوان يدويًا","Copy manually"),true))}),btn(L("تحديث","Refresh"),"",()=>refresh(false))));
+const away = card(L("٢) من أي مكان (Tailscale)", "2) From anywhere (Tailscale)"), steps([L("ثبّت Tailscale على كمبيوتر المدير وسجّل دخول.","Install Tailscale on the manager PC and sign in."),L("وصّل الموبايل بالشبكة المصرح بها في Tailscale.","Connect the phone to the authorized tailnet."),L("افتح العنوان التالي: أول مرة بكود الربط، وبعدها بالباسورد.","Open the address below: pairing code the first time, then your password.")]),row(tailText,btn(L("نسخ","Copy"),"",()=>{if(D.tailscale)navigator.clipboard.writeText("https://"+D.tailscale+":8080").then(()=>flash(L("تم النسخ","Copied"))).catch(()=>flash(L("انسخ العنوان يدويًا","Copy manually"),true))}),btn(L("تحديث","Refresh"),"",()=>refresh(false))));
 const perms=card(L("إدارة أجهزة الموبايل وصلاحياتها","Mobile devices and permissions"));
 if(D.local) renderPhones(perms);
 const tk = el("input", null, { placeholder: D.telegram ? "••••••" : "123456:ABC…", dir: "ltr", autocomplete: "off" }), cid = el("input", null, { placeholder: "Chat ID", dir: "ltr" }), found = el("div", null, { class: "chips" });
@@ -464,7 +515,7 @@ if (r.ok) { r.j.newKey ? prompt(t("recShown"), r.j.newKey) : flash(t("saved")); 
 };
 const groups = [[L("الإشعارات", "Notifications"), [nt, tgc, pn]], [L("الحفظ والمسح", "Retention"), [rp, pp]], [L("الألوان والاسم", "Look and name"), [bp, bgc, p1]], [L("الموبايل", "Phone"), [wifi, away, perms]], [L("كلمة السر", "Password"), [p3, so, fr]]];
 const permitted=new Set();if(allow("notifications")){permitted.add(nt);permitted.add(pn)}if(allow("telegram"))permitted.add(tgc);if(allow("purge"))permitted.add(rp);if(allow("settings")){permitted.add(rp);permitted.add(pp);permitted.add(bp);permitted.add(bgc);permitted.add(p1)}if(allow("password"))permitted.add(p3);if(D.local)[wifi,away,perms,so,fr].forEach(p=>permitted.add(p));if(!D.local){nr.disabled=true;rl.hidden=true;}if(!allow("purge")){[mdays,rOld,rAll,ppw,pb,purgeD].forEach(n=>n.disabled=true)}if(!allow("settings"))ret.disabled=true;
-const bar = el("div", null, { class: "subtabs" }), show = i => { setG = i; sv.style.position = i === 4 ? "static" : ""; groups.forEach(([, ps], j) => ps.forEach(x => x.hidden = i !== j || !permitted.has(x))); [...bar.children].forEach((b, j) => {b.setAttribute("aria-pressed", String(i === j));b.hidden=!groups[j][1].some(x=>permitted.has(x))}); };
+const bar = el("div", null, { class: "subtabs" }), show = i => { setG = i; sv.style.position = i === 4 ? "static" : ""; sv.hidden = i === 3; groups.forEach(([, ps], j) => ps.forEach(x => x.hidden = i !== j || !permitted.has(x))); [...bar.children].forEach((b, j) => {b.setAttribute("aria-pressed", String(i === j));b.hidden=!groups[j][1].some(x=>permitted.has(x))}); };
 groups.forEach(([name], i) => bar.append(btn(name, "fchip", () => show(i))));
 root.replaceChildren(bar, ...groups.flatMap(g => g[1]), sv); if(!groups[setG][1].some(x=>permitted.has(x)))setG=Math.max(0,groups.findIndex(g=>g[1].some(x=>permitted.has(x))));show(setG);
 }

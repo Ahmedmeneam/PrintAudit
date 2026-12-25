@@ -15,6 +15,7 @@ var phonePermissions = []string{"dashboard", "operations", "previews", "filter",
 type Phone struct {
 	ID, Name              string
 	CodeHash, BrowserHash string `json:",omitempty"`
+	PassHash              string `json:",omitempty"` // phone password, chosen once at pairing
 	Allowed               bool
 	Permissions           map[string]bool
 	Seen                  int64
@@ -59,7 +60,24 @@ func (s *store) phoneCan(r *http.Request, k string) bool {
 	defer s.Unlock()
 	return s.phoneCanLocked(r, k)
 }
-func (s *store) phoneLogin(w http.ResponseWriter, r *http.Request, code string) {
+
+// ownPhoneLocked returns the registration this browser was paired with.
+func (s *store) ownPhoneLocked(r *http.Request) *Phone {
+	c, e := r.Cookie("pa_phone")
+	if e != nil {
+		return nil
+	}
+	for _, p := range s.cfg.Phones {
+		if p.BrowserHash != "" && eq(sum(c.Value), p.BrowserHash) {
+			return p
+		}
+	}
+	return nil
+}
+
+// phoneLogin accepts the one-time pairing code (with a new password) the first
+// time, then only that password, until the manager renews or removes the phone.
+func (s *store) phoneLogin(w http.ResponseWriter, r *http.Request, input, newPass string) {
 	s.Lock()
 	defer s.Unlock()
 	ip := ipOf(r)
@@ -67,37 +85,47 @@ func (s *store) phoneLogin(w http.ResponseWriter, r *http.Request, code string) 
 		errc(w, 429, "too_many")
 		return
 	}
-	code = strings.TrimSpace(code)
+	own := s.ownPhoneLocked(r)
 	var p *Phone
-	if len(code) == 32 {
+	if code := strings.TrimSpace(input); len(code) == 32 {
 		for _, v := range s.cfg.Phones {
-			if v.Allowed && eq(v.CodeHash, sum(code)) {
+			if v.Allowed && v.CodeHash != "" && eq(v.CodeHash, sum(code)) {
 				p = v
 				break
 			}
 		}
 	}
-	if p == nil {
+	secret := ""
+	if p != nil { // pairing
+		if p.BrowserHash != "" && p != own {
+			s.fail("phone" + ip)
+			errc(w, 401, "phone_bound")
+			return
+		}
+		if n := len([]rune(newPass)); n < 6 || n > 128 {
+			errc(w, 400, "phone_newpass")
+			return
+		}
+		before := *p
+		secret = token(32)
+		p.BrowserHash, p.PassHash, p.CodeHash = sum(secret), hashPW(newPass), ""
+		if s.saveCfg() != nil {
+			*p = before
+			errc(w, 500, "fail")
+			return
+		}
+	} else if own != nil && own.Allowed && own.PassHash != "" && checkPW(own.PassHash, input) {
+		p = own
+		c, _ := r.Cookie("pa_phone")
+		secret = c.Value
+	} else {
 		s.fail("phone" + ip)
 		s.audit(ip, "phone_login_fail", "")
 		errc(w, 401, "phone_code")
 		return
 	}
-	b, e := r.Cookie("pa_phone")
-	if p.BrowserHash == "" {
-		secret := token(32)
-		p.BrowserHash = sum(secret)
-		if s.saveCfg() != nil {
-			p.BrowserHash = ""
-			errc(w, 500, "fail")
-			return
-		}
-		http.SetCookie(w, &http.Cookie{Name: "pa_phone", Value: secret, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: 31536000})
-	} else if e != nil || !eq(sum(b.Value), p.BrowserHash) {
-		s.fail("phone" + ip)
-		errc(w, 401, "phone_bound")
-		return
-	}
+	// Renewed on every login so a phone in regular use stays paired.
+	http.SetCookie(w, &http.Cookie{Name: "pa_phone", Value: secret, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: 31536000})
 	if s.phoneSessions == nil {
 		s.phoneSessions = map[string]phoneSession{}
 	}
@@ -203,6 +231,7 @@ func (s *store) phonesH(w http.ResponseWriter, r *http.Request) {
 		code := token(16)
 		p.CodeHash = sum(code)
 		p.BrowserHash = ""
+		p.PassHash = ""
 		p.Seen = 0
 		revoke = p.ID
 		out["code"] = code

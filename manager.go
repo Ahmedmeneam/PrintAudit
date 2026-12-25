@@ -79,6 +79,7 @@ type EV struct {
 }
 type store struct {
 	sync.Mutex
+	stress        *stressRun
 	dir, fp       string
 	cfg           Config
 	events        []Event
@@ -362,6 +363,19 @@ func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	// read the upload before locking, so a slow network never stalls the other devices
 	bad := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&in) != nil
+	// Write the pictures to disk before taking the lock, many at a time, so one
+	// slow flush never makes every other device wait in line.
+	var staged []string
+	if !bad && r.Method == "POST" && s.deviceAllowed(r.Header.Get("X-Device"), tok) {
+		staged = s.stagePreviews(in)
+		defer func() {
+			for _, p := range staged {
+				if p != "" {
+					os.Remove(p) // no-op once renamed into place
+				}
+			}
+		}()
+	}
 	s.Lock()
 	defer s.Unlock()
 	d := s.cfg.Devices[r.Header.Get("X-Device")]
@@ -403,8 +417,21 @@ func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 	if head == "" && len(s.events) > 0 {
 		head = s.cfg.Anchor
 	}
-	for _, e := range in {
+	var stressLog bytes.Buffer
+	if v := r.Header.Get("X-PA-Stress"); v != "" {
+		s.stressProgress(d, v)
+	}
+	for i, e := range in {
+		pre := ""
+		if i < len(staged) {
+			pre = staged[i]
+		}
 		if !idRe.MatchString(e.ID) || labels[e.Kind] == "" {
+			continue
+		}
+		if isStress(e.Path) { // measured, never recorded
+			s.stressCount(d, e, pre != "")
+			fmt.Fprintln(&stressLog, e.ID, e.Kind)
 			continue
 		}
 		if seenBatch[e.ID] {
@@ -412,7 +439,7 @@ func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 		}
 		seenBatch[e.ID] = true
 		if s.ids[e.ID] {
-			if !s.indexedLatePreview(d.ID, e) {
+			if !s.indexedLatePreview(d.ID, e, pre) {
 				reply(w, 500, nil)
 				return
 			}
@@ -431,12 +458,27 @@ func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 		if th != "" && e.Kind != "denied" && e.Kind != "tamper" && !s.cfg.PreviewOff { // small picture of the file
 			if b, err := base64.StdEncoding.DecodeString(th); err == nil && validJPEG(b) {
 				os.MkdirAll(filepath.Join(s.dir, "thumbs"), 0700)
-				e.HasThumb = os.WriteFile(s.thumbPath(e.ID), b, 0600) == nil
+				if pre != "" && os.Rename(pre, s.thumbPath(e.ID)) == nil {
+					e.HasThumb = true
+				} else {
+					e.HasThumb = writePreviewAtomic(s.thumbPath(e.ID), b) == nil
+				}
 			}
 		}
 		e.Hash = chainHash(e)
 		head = e.Hash
 		fresh = append(fresh, e)
+	}
+	if stressLog.Len() > 0 { // same disk cost as a real batch
+		p := filepath.Join(s.dir, "stress.tmp")
+		if st, e := os.Stat(p); e == nil && st.Size() > 8<<20 {
+			os.Remove(p)
+		}
+		if sf, e := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); e == nil {
+			sf.Write(stressLog.Bytes())
+			sf.Sync()
+			sf.Close()
+		}
 	}
 	// Append one batch, roll back an incomplete write before acknowledging.
 	st, statErr := f.Stat()
@@ -482,11 +524,14 @@ func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 	if len(fresh) > 0 {
 		s.cfg.Head = head
 	}
-	if err := s.saveCfg(); err != nil {
-		reply(w, 500, nil)
-		return
+	// A preview-only upload changes nothing in the configuration: skip that flush.
+	if len(fresh) > 0 || r.Header.Get("X-PA-Preview-Only") != "1" {
+		if err := s.saveCfg(); err != nil {
+			reply(w, 500, nil)
+			return
+		}
 	}
-	reply(w, 200, map[string]any{"accepted": len(fresh), "preview": !s.cfg.PreviewOff, "maxMB": s.cfg.PreviewMaxMB})
+	reply(w, 200, map[string]any{"accepted": len(fresh), "preview": !s.cfg.PreviewOff, "maxMB": s.cfg.PreviewMaxMB, "stress": s.stressOrderFor()})
 }
 
 // ---- manager API (session cookie) ----
@@ -518,12 +563,20 @@ func (s *store) login(w http.ResponseWriter, r *http.Request) {
 
 func (s *store) loginH(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Password, Key, New string }
+	if r.TLS != nil && r.Method == "GET" { // tells the sign-in page which field to show
+		s.Lock()
+		p := s.ownPhoneLocked(r)
+		paired := p != nil && p.PassHash != ""
+		s.Unlock()
+		reply(w, 200, map[string]bool{"paired": paired})
+		return
+	}
 	if r.Method != "POST" || !body(r, &in) {
 		reply(w, 400, nil)
 		return
 	}
 	if r.TLS != nil {
-		s.phoneLogin(w, r, in.Password)
+		s.phoneLogin(w, r, in.Password, in.New)
 		return
 	}
 	s.Lock()
@@ -580,7 +633,14 @@ func (s *store) filter(q url.Values, perDevice, max int) []EV {
 	fmt.Sscan(q.Get("from"), &from)
 	fmt.Sscan(q.Get("to"), &to)
 	out, per := []EV{}, map[string]int{}
-	for i := len(s.events) - 1; i >= 0 && len(out) < max; i-- {
+	// Stop scanning once every visible device has its full share.
+	want, full := 0, 0
+	for id, d := range s.cfg.Devices {
+		if d.State != "removed" && d.State != "pending" && (dev == "" && d.State != "archived" || dev == id) {
+			want++
+		}
+	}
+	for i := len(s.events) - 1; i >= 0 && len(out) < max && (want == 0 || full < want); i-- {
 		e := s.events[i]
 		d := s.cfg.Devices[e.Device]
 		if d == nil || d.State == "removed" || d.State == "archived" && dev != d.ID || dev != "" && e.Device != dev || e.Time < from || e.Time >= to || perDevice > 0 && per[e.Device] >= perDevice {
@@ -593,6 +653,9 @@ func (s *store) filter(q url.Values, perDevice, max int) []EV {
 			continue
 		}
 		per[e.Device]++
+		if perDevice > 0 && per[e.Device] == perDevice {
+			full++
+		}
 		src := e.Source
 		aid := e.SourceAgent
 		if aid == "" {
@@ -995,6 +1058,7 @@ func (s *store) handler() http.Handler {
 	}
 	mgmt := guard
 	m.HandleFunc("/api/phones", guard(s.phonesH))
+	m.HandleFunc("/api/stress", mgmt(s.stressH))
 	m.HandleFunc("/api/testnotify", mgmt(func(w http.ResponseWriter, r *http.Request) {
 		s.Lock()
 		s.extra = append(s.extra, map[string]string{"ar": "إشعار تجريبي من PrintAudit", "en": "PrintAudit test notification"}[s.cfg.Lang])

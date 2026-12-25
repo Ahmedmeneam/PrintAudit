@@ -72,6 +72,8 @@ func TestPhonePermissions(t *testing.T) {
 		t.Fatal("credential leak")
 	}
 	w, _ = do(true, "POST", "/api/login", `{"password":"`+code+`"}`)
+	must(w, 400) // a password must be chosen when pairing
+	w, _ = do(true, "POST", "/api/login", `{"password":"`+code+`","new":"phone-pass"}`)
 	must(w, 200)
 	ck := w.Result().Cookies()
 	if len(ck) != 2 {
@@ -79,6 +81,20 @@ func TestPhonePermissions(t *testing.T) {
 	}
 	w, _ = do(true, "POST", "/api/login", `{"password":"`+code+`"}`)
 	must(w, 401)
+	// Later logins use the password, on the paired browser only.
+	var paired *http.Cookie
+	for _, c := range ck {
+		if c.Name == "pa_phone" {
+			paired = c
+		}
+	}
+	w, _ = do(true, "POST", "/api/login", `{"password":"phone-pass"}`)
+	must(w, 401)
+	w, _ = do(true, "POST", "/api/login", `{"password":"wrong-pass"}`, paired)
+	must(w, 401)
+	w, _ = do(true, "POST", "/api/login", `{"password":"phone-pass"}`, paired)
+	must(w, 200)
+	ck = w.Result().Cookies()
 	w, _ = do(true, "GET", "/api/data", "", ck...)
 	must(w, 200)
 	for _, p := range []string{"/api/export", "/api/security", "/api/phones"} {
@@ -109,6 +125,11 @@ func TestPhonePermissions(t *testing.T) {
 	w, _ = do(false, "POST", "/api/phones", strings.Replace(edit, `"Allowed":true`, `"Allowed":false`, 1), local)
 	must(w, 200)
 	w, _ = do(true, "GET", "/api/data", "", ck...)
+	must(w, 401)
+	// Renewing ends the pairing: the old password stops working.
+	w, _ = do(false, "POST", "/api/phones", `{"Action":"renew","ID":"`+id+`"}`, local)
+	must(w, 200)
+	w, _ = do(true, "POST", "/api/login", `{"password":"phone-pass"}`, paired)
 	must(w, 401)
 	// The registrations, limit and permissions persist, but sessions do not.
 	s2, e := openStore(dir)

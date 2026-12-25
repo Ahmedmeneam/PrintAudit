@@ -18,11 +18,17 @@ func watchRaw(root string, emit func([]fileNotice)) error {
 		return err
 	}
 	defer syscall.CloseHandle(h)
-	buf := make([]byte, 64*1024)
+	// A large buffer absorbs bursts of hundreds of changes. Windows limits
+	// network folders to 64 KB, so fall back to that if it refuses.
+	buf := make([]byte, 1<<20)
 	for {
 		var n uint32
 		err = syscall.ReadDirectoryChanges(h, &buf[0], uint32(len(buf)), true, 0x1|0x2|0x8|0x10, &n, nil, 0)
 		if err != nil {
+			if len(buf) > 64<<10 && err == syscall.Errno(87) { // ERROR_INVALID_PARAMETER
+				buf = buf[:64<<10]
+				continue
+			}
 			return err
 		}
 		if n == 0 || n > uint32(len(buf)) {

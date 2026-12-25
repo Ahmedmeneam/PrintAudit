@@ -17,3 +17,59 @@ body{padding-top:env(safe-area-inset-top)}.pop{inset-inline:10px;width:auto;top:
 
 /* Independent alert sound control; same toolbar geometry as the bell. */
 .tools .sound-toggle[aria-pressed="false"]{color:#9ba9be}
+
+/* Permission rows: label and switch always stay on one line. */
+.phone-perms{gap:0 18px}.perm{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;padding:6px 0;border-bottom:1px solid var(--line);font-size:14px;color:var(--text);cursor:pointer}
+#more{display:none}
+
+/* Compact phone layout. */
+@media(max-width:700px){
+.appbar{flex-wrap:nowrap;padding:8px 12px;padding-top:8px}.brandcard{gap:8px}.logowrap{width:36px;height:36px;border-radius:10px}.bname{font-size:15px}
+.tools{position:relative;flex:none;gap:4px}.tools .icon{min-width:40px;min-height:40px;height:40px;padding:0;background:transparent;border-color:transparent}
+#more{display:inline-grid;font-size:22px}#soundToggle,#lang,#theme,#out{display:none}
+.tools.open #soundToggle,.tools.open #lang,.tools.open #theme,.tools.open #out{display:inline-grid;position:absolute;top:50px;inset-inline-end:0;width:52px;height:46px;background:var(--side);border-color:#ffffff30;border-radius:0;z-index:30}
+.tools.open #lang{top:95px}.tools.open #theme{top:140px}.tools.open #out{top:185px}
+.top{padding:12px 12px 0;gap:8px}.top h2{font-size:18px}
+main{padding:2px 12px calc(84px + env(safe-area-inset-bottom))}
+.hero{gap:8px;margin-top:8px}.chart{padding:10px 14px;border-radius:14px}.chart-h{font-size:13px}.chart-h b{font-size:26px}.bars{height:44px;margin-top:4px}.axis{font-size:11px;margin-top:2px}
+.counts{grid-template-columns:repeat(4,minmax(0,1fr));border-radius:14px}.counts>div{padding:8px 3px;align-content:start}.counts b{font-size:20px}.counts small{font-size:11px;line-height:1.35}
+.panel,details{padding:12px;margin:8px 0;border-radius:14px;box-shadow:none}
+.searchrow{gap:6px}.searchrow input,.searchrow button{min-height:40px;padding:6px 12px}
+.chips{gap:6px}.fchip{min-height:36px;padding:4px 12px;font-size:13px}
+.subtabs{flex-wrap:nowrap;overflow-x:auto;justify-content:safe center;margin-top:0;padding-bottom:4px}.subtabs>button{flex:none}
+#settings:not([hidden]),#devices:not([hidden]){grid-template-columns:minmax(0,1fr);gap:8px;padding-top:8px}
+.phone-perms{grid-template-columns:minmax(0,1fr)}.phone-entry{padding:10px}
+.nav{padding:5px 5px calc(5px + env(safe-area-inset-bottom));border-radius:16px 16px 0 0}.nav button{min-height:48px}
+.empty{padding:24px 12px}
+input,select{max-width:100%;min-width:0}input[type=file]{width:100%}
+}
+
+/* Phone pages: one idea per row, nothing cut off. */
+@media(max-width:700px){
+/* events: preview, name, then one line of details; the full path opens on tap */
+.events tr.ev{grid-template-columns:42px minmax(0,1fr) auto;grid-template-areas:"pv fl fl" "pv op tm" "pv dv ce";gap:2px 8px;padding:9px;margin-top:6px;align-items:center}
+.events .pv .thumb,.events .pv .tile{width:42px;height:42px}.events .fl small,.events td.sr{display:none}
+.events .fname{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;word-break:normal}
+.events td.tm,.events td.ce{text-align:end;font-size:12px}.events .chip{font-size:12px;padding:0 9px}
+.modal.drawer .viewer{gap:10px}.modal.drawer .viewer .tile{width:72px;height:72px;font-size:17px}
+.kv{grid-template-columns:auto minmax(0,1fr);gap:8px 12px}
+/* devices */
+#devices .panel .row{gap:8px}#devices .panel>.row>label{flex:1 1 0}#devices .panel>.row>label:has(input[type=color]){flex:0 0 56px}#devices .panel>.row>button{flex:1 0 100%}
+#devices .panel>p{font-size:12px;line-height:1.6;margin-bottom:0}#devices .code{font-size:15px;letter-spacing:0;width:100%;text-align:center}
+/* security log as cards */
+#security table,#security tbody{display:block}#security tr:not(.ev){display:none}
+#security tr.ev{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:9px 11px;margin-top:6px;font-size:13px}
+#security td:nth-child(1),#security td:nth-child(2){font-size:12px;color:var(--muted)}#security td:nth-child(2),#security td:nth-child(4){text-align:end}#security td:nth-child(3){font-weight:700}
+/* help topics: a single swipeable strip, so the text is visible at once */
+.helpnav{display:flex;overflow-x:auto;gap:6px;min-width:0;padding-bottom:4px}.helpnav button{flex:none;white-space:nowrap}
+.helpcard h3{font-size:17px}.helpcard li{padding:10px;gap:9px;line-height:1.7;font-size:14px}.helpcard li:before{width:22px;height:22px;font-size:11px}
+/* settings */
+.subtabs{display:grid;grid-template-columns:1fr 1fr;overflow:visible}
+label:has(>input[type=radio]),label:has(>input[type=checkbox]:first-child){display:flex;align-items:center;justify-content:flex-start;gap:10px;min-height:40px}
+.tbl2 tr{padding:3px 0}.tbl2 .muted{font-size:11px}
+#settings .panel>.muted,#settings .panel p.muted{font-size:12.5px;line-height:1.6}
+#settings>button{min-height:44px;bottom:calc(66px + env(safe-area-inset-bottom))}
+input[type=file]{font-size:13px}
+}
+@media(max-width:700px){#settings label:has(input[type=radio]){display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:10px}#settings input[type=radio]{width:18px;flex:none}}
+.pv-wait{font-size:11px;animation:pvw 1.2s ease-in-out infinite alternate}@keyframes pvw{to{opacity:.45}}

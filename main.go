@@ -33,7 +33,7 @@ type Event struct {
 	fid                                                            string
 }
 
-const version = "1.6.4"
+const version = "1.6.10"
 
 var errRepair = errors.New("needs re-pairing")
 

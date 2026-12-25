@@ -137,7 +137,7 @@ func max2(a, b int) int {
 
 // psdPreview returns the small JPEG Photoshop stores near the start of a PSD/PSB (image resource 1036).
 func psdPreview(path string) []byte {
-	f, err := os.Open(path)
+	f, err := openShared(path)
 	if err != nil {
 		return nil
 	}
@@ -210,7 +210,7 @@ func nativeThumb(path string) ([]byte, bool) {
 	var f io.ReadSeeker
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".png", ".jpg", ".jpeg", ".gif":
-		file, err := os.Open(path)
+		file, err := openShared(path)
 		if err != nil {
 			return nil, false
 		}
@@ -256,7 +256,7 @@ type thumbs struct {
 }
 
 func newThumbs(agentDir string, workers int) *thumbs {
-	t := &thumbs{dir: filepath.Join(agentDir, "thumbs"), jobs: make(chan thumbJob, 2048), slow: make(chan thumbJob, 100), shell: make(chan thumbJob, 256), active: map[string]bool{}, retry: map[string]time.Time{}, workers: workers}
+	t := &thumbs{dir: filepath.Join(agentDir, "thumbs"), jobs: make(chan thumbJob, 2048), slow: make(chan thumbJob, 100), shell: make(chan thumbJob, 2048), active: map[string]bool{}, retry: map[string]time.Time{}, workers: workers}
 	os.MkdirAll(t.dir, 0700)
 	t.on.Store(true)
 	t.maxMB.Store(1024)
@@ -268,7 +268,11 @@ func startThumbs(agentDir string) *thumbs {
 	for i := 0; i < t.workers; i++ {
 		go t.run()
 	}
-	go t.runShell()
+	// Windows renders PDF and TIFF. Two lanes keep up with a busy folder
+	// without competing hard with the print software.
+	for i := 0; i < 2; i++ {
+		go t.runShell()
+	}
 	return t
 }
 func (t *thumbs) file(fid string) string { return filepath.Join(t.dir, fid+".jpg") }
@@ -399,7 +403,7 @@ func (t *thumbs) runShell() {
 		batch := []thumbJob{first}
 		timer := time.NewTimer(250 * time.Millisecond)
 	collect:
-		for len(batch) < 16 {
+		for len(batch) < 64 { // one PowerShell start is shared by the whole batch
 			select {
 			case j := <-t.shell:
 				batch = append(batch, j)
@@ -440,7 +444,7 @@ func shellThumbs(batch []thumbJob, t *thumbs) {
 		return
 	}
 	defer os.Remove(list)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-STA", "-Command", shellScript)
 	hide(cmd)
@@ -503,7 +507,7 @@ function SaveSmall($img,$dst) {
 }
 function SaveWIC($src,$dst) {
  Add-Type -AssemblyName PresentationCore
- $stream=[IO.File]::Open($src,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+ $stream=[IO.File]::Open($src,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]7)
  try {
   $im=[System.Windows.Media.Imaging.BitmapImage]::new();$im.BeginInit();$im.CacheOption=[System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad;$im.StreamSource=$stream;$meta=[System.Windows.Media.Imaging.BitmapDecoder]::Create($stream,[System.Windows.Media.Imaging.BitmapCreateOptions]::DelayCreation,[System.Windows.Media.Imaging.BitmapCacheOption]::None);$frame=$meta.Frames[0];if($frame.PixelWidth -ge $frame.PixelHeight){$im.DecodePixelWidth=128}else{$im.DecodePixelHeight=128};$stream.Position=0;$im.EndInit()
   $enc=[System.Windows.Media.Imaging.PngBitmapEncoder]::new();$enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($im));$mem=[IO.MemoryStream]::new()

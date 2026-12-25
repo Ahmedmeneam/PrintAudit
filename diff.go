@@ -163,6 +163,9 @@ func diff(base, prev, cur Snap) (ev []Event) {
 				if filepath.Dir(old) == filepath.Dir(p) {
 					kind = "rename"
 				}
+				if existed && !n.Dir { // moved onto a file that was there
+					kind = "replace"
+				}
 				e := Event{Kind: kind, Path: p, OldPath: old, fid: n.ID, Folder: n.Dir, PreviewKey: previewKey(p, n)}
 				if n.Dir {
 					e.Contents, e.ContentsCount = folderEntries(base, old)
@@ -175,7 +178,11 @@ func diff(base, prev, cur Snap) (ev []Event) {
 		case !existed:
 			ev = append(ev, Event{Kind: "create", Path: p, fid: n.ID, Folder: n.Dir, PreviewKey: previewKey(p, n)})
 		case !n.Dir: // includes "safe save" (new file swapped in under the same name): the user saved it
-			ev = append(ev, Event{Kind: "modify", Path: p, fid: n.ID, PreviewKey: previewKey(p, n)})
+			kind := "modify"
+			if n.Mod < base[p].Mod { // older content under the same name: copied over it
+				kind = "replace"
+			}
+			ev = append(ev, Event{Kind: kind, Path: p, fid: n.ID, PreviewKey: previewKey(p, n)})
 		}
 	}
 	// children of a renamed folder are not reported one by one

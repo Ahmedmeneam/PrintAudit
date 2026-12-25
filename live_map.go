@@ -51,7 +51,7 @@ func newLiveIndex(base Snap) *liveIndex {
 	return &liveIndex{files: base, created: map[string]time.Time{}, removed: Snap{}, removedAt: map[string]time.Time{}}
 }
 func eventMeta(kind, p string, m Meta) Event {
-	return Event{Kind: kind, Path: p, Folder: m.Dir, PreviewKey: previewKey(p, m)}
+	return Event{Kind: kind, Path: p, Folder: m.Dir, PreviewKey: previewKey(p, m), fid: m.ID}
 }
 
 // One short burst of OS notifications. Keep explicit create/delete cycles; coalesce only

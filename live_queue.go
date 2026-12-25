@@ -18,6 +18,8 @@ import (
 )
 
 const liveBatchLimit = 12 << 20
+
+var onStress func(stressOrder) // set by the running agent
 const maxBatchEvents = 200
 
 type liveQueue struct {
@@ -269,6 +271,7 @@ func runLiveAgent(c agentCfg, dir string) {
 	}()
 	go liveSend(c, dir, q, pq, th, &evidence)
 	go livePreviews(c, dir, pq, th)
+	os.RemoveAll(filepath.Join(c.Folder, stressDir)) // left over from an interrupted stress test
 	sp := filepath.Join(dir, "snapshot.json")
 	var old Snap
 	load(sp, &old)
@@ -314,40 +317,52 @@ func runLiveAgent(c agentCfg, dir string) {
 	}()
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
-	checkpoint := time.NewTicker(30 * time.Second)
-	defer checkpoint.Stop()
-	var pending []fileNotice
-	flush := func() {
-		if len(pending) == 0 {
-			if idx.old != "" && time.Since(idx.oldAt) > time.Second {
-				p := idx.old
-				idx.old = ""
-				m, ok := idx.lookup(p)
-				e := eventMeta("delete", p, m)
-				if !ok {
-					e.PreviewKey = ""
-				}
-				if m.Dir {
-					e.Contents, e.ContentsCount = folderEntries(idx.files, p)
-				}
-				idx.remove(p, m.Dir)
-				if !noise(filepath.Base(p)) {
-					liveSubmit(q, c, dir, []Event{e})
-				}
-			}
-			return
-		}
-		es := idx.mapBatch(pending, time.Now(), nil)
-		pending = nil
-		for i := range es {
-			es[i].Time = time.Now().Unix()
-		}
+	sweeper := time.NewTicker(15 * time.Second)
+	defer sweeper.Stop()
+	missing := map[string]bool{}
+	moves := &mover{}
+	onStress = func(o stressOrder) { startStress(c.Folder, o, 4*time.Minute) }
+	submit := func(es []Event) {
 		liveSubmit(q, c, dir, es)
 		for _, e := range es {
 			if e.PreviewKey != "" && e.Kind != "delete" && retryPreviewType(e.Path) {
 				th.add(e.Path, e.PreviewKey, false)
 			}
 		}
+	}
+	checkpoint := time.NewTicker(30 * time.Second)
+	defer checkpoint.Stop()
+	var pending []fileNotice
+	flush := func() {
+		var es []Event
+		if len(pending) > 0 {
+			es = idx.mapBatch(pending, time.Now(), nil)
+			pending = nil
+			for i := range es {
+				es[i].Time = time.Now().Unix()
+			}
+		} else if idx.old != "" && time.Since(idx.oldAt) > time.Second {
+			p := idx.old
+			idx.old = ""
+			m, ok := idx.lookup(p)
+			e := eventMeta("delete", p, m)
+			if !ok {
+				e.PreviewKey = ""
+			}
+			if m.Dir {
+				e.Contents, e.ContentsCount = folderEntries(idx.files, p)
+			}
+			idx.remove(p, m.Dir)
+			if !noise(filepath.Base(p)) {
+				es = []Event{e}
+			}
+		}
+		for _, e := range es { // picture at once; the record waits for the file to settle
+			if e.PreviewKey != "" && e.Kind != "delete" && retryPreviewType(e.Path) {
+				th.add(e.Path, e.PreviewKey, false)
+			}
+		}
+		submit(moves.pair(es, time.Now()))
 	}
 	for {
 		select {
@@ -358,6 +373,10 @@ func runLiveAgent(c agentCfg, dir string) {
 			}
 		case <-tick.C:
 			flush()
+		case <-sweeper.C:
+			if len(pending) == 0 && len(notices) == 0 {
+				submit(moves.pair(sweep(idx, missing), time.Now()))
+			}
 		case <-checkpoint.C:
 			flush()
 			if e := save(sp, idx.files); e != nil {
@@ -411,6 +430,9 @@ func livePost(client *http.Client, c agentCfg, host string, es []Event, backlog 
 			req.Header.Set("X-PA-Preview-Batches", strconv.Itoa(backlog[1]))
 		}
 	}
+	if v, ok := stressStatus.Load().(string); ok {
+		req.Header.Set("X-PA-Stress", v)
+	}
 	if len(backlog) > 0 && backlog[0] == -1 {
 		req.Header.Set("X-PA-Preview-Only", "1")
 	}
@@ -423,8 +445,12 @@ func livePost(client *http.Client, c agentCfg, host string, es []Event, backlog 
 	var out struct {
 		Preview bool
 		MaxMB   int
+		Stress  *stressOrder
 	}
 	json.NewDecoder(r.Body).Decode(&out)
+	if out.Stress != nil && onStress != nil && r.StatusCode == 200 {
+		onStress(*out.Stress)
+	}
 	return r.StatusCode, retry, out.Preview, out.MaxMB
 }
 
@@ -570,6 +596,18 @@ func livePreviews(c agentCfg, dir string, q *liveQueue, th *thumbs) {
 						size += len(raw) + 1
 						u.changed = true
 						continue
+					}
+				}
+				// A file seen while it was still being copied has a new version by now:
+				// for its creation, the finished file's picture is the right one.
+				if e.Kind == "create" && now-e.Time < 600 && !fileBeingWritten(e.Path) {
+					if k := currentPreviewKey(e.Path); k != "" && k != e.TF {
+						if b, er := os.ReadFile(th.file(e.TF)); er != nil || !validJPEG(b) {
+							e.PreviewKey, e.TF, u.changed = k, k, true
+							th.add(e.Path, k, false)
+							u.remain = append(u.remain, e)
+							continue
+						}
 					}
 				}
 				if now-e.Time > 86400 {

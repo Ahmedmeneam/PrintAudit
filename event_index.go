@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -73,7 +74,53 @@ func (s *store) eventContents(w http.ResponseWriter, r *http.Request) {
 	s.Unlock()
 	reply(w, 200, map[string]any{"Contents": e.Contents, "ContentsCount": e.ContentsCount})
 }
-func (s *store) indexedLatePreview(device string, e Event) bool {
+func (s *store) deviceAllowed(id, tok string) bool {
+	s.Lock()
+	defer s.Unlock()
+	d := s.cfg.Devices[id]
+	return d != nil && d.State != "removed" && d.State != "pending" && tok != "" && eq(d.TokenHash, sum(tok))
+}
+
+// stagePreviews durably writes the valid pictures of one upload to temporary
+// files. An entry left empty falls back to the ordinary write under the lock.
+func (s *store) stagePreviews(in []Event) []string {
+	out := make([]string, len(in))
+	dir := filepath.Join(s.dir, "thumbs")
+	var wg sync.WaitGroup
+	for i := range in {
+		if in[i].Thumb == "" || len(in[i].Thumb) > 2*maxThumbBytes || !idRe.MatchString(in[i].ID) {
+			continue
+		}
+		wg.Add(1)
+		stageSem <- struct{}{}
+		go func(i int) {
+			defer func() { <-stageSem; wg.Done() }()
+			b, err := base64.StdEncoding.DecodeString(in[i].Thumb)
+			if err != nil || len(b) > maxThumbBytes || !validJPEG(b) || os.MkdirAll(dir, 0700) != nil {
+				return
+			}
+			f, err := os.CreateTemp(dir, "preview-*.tmp")
+			if err != nil {
+				return
+			}
+			_, err = f.Write(b)
+			if err == nil {
+				err = f.Sync()
+			}
+			if f.Close() != nil || err != nil {
+				os.Remove(f.Name())
+				return
+			}
+			out[i] = f.Name()
+		}(i)
+	}
+	wg.Wait()
+	return out
+}
+
+var stageSem = make(chan struct{}, 64) // bound on concurrent picture writes
+
+func (s *store) indexedLatePreview(device string, e Event, staged ...string) bool {
 	if s.cfg.PreviewOff || e.Thumb == "" || e.PreviewKey == "" {
 		return true
 	}
@@ -83,7 +130,7 @@ func (s *store) indexedLatePreview(device string, e Event) bool {
 		return true
 	}
 	old := s.events[i]
-	if old.Device != device || old.PreviewKey != e.PreviewKey || old.Kind == "denied" || old.Kind == "tamper" {
+	if old.Device != device || old.PreviewKey != e.PreviewKey && old.Kind != "create" || old.Kind == "denied" || old.Kind == "tamper" {
 		return true
 	}
 	if s.lateThumbs[e.ID] || old.HasThumb {
@@ -94,7 +141,13 @@ func (s *store) indexedLatePreview(device string, e Event) bool {
 		return true
 	}
 	os.MkdirAll(filepath.Join(s.dir, "thumbs"), 0700)
-	if writePreviewAtomic(s.thumbPath(e.ID), b) == nil {
+	place := func() error {
+		if len(staged) > 0 && staged[0] != "" && os.Rename(staged[0], s.thumbPath(e.ID)) == nil {
+			return nil
+		}
+		return writePreviewAtomic(s.thumbPath(e.ID), b)
+	}
+	if place() == nil {
 		if s.lateThumbs == nil {
 			s.lateThumbs = map[string]bool{}
 		}
