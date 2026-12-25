@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -79,6 +82,44 @@ func scan(root string, known Snap) (Snap, error) {
 	return out, err
 }
 
+// A preview key identifies a specific version, not just the file name or reused file ID.
+func previewKey(p string, m Meta) string {
+	if m.Dir || !previewType(p) {
+		return ""
+	}
+	id := m.ID
+	if id == "" {
+		id = p
+	}
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d", id, m.Size, m.Mod)))
+	return fmt.Sprintf("%x", h[:16])
+}
+func folderEntries(base Snap, root string) ([]FolderEntry, int) {
+	var out []FolderEntry
+	n, used := 0, 0
+	prefix := root + string(os.PathSeparator)
+	paths := make([]string, 0)
+	for p := range base {
+		if strings.HasPrefix(p, prefix) {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		m := base[p]
+		rel := strings.TrimPrefix(p, prefix)
+		n++
+		item := FolderEntry{Path: rel, Size: m.Size, Dir: m.Dir}
+		b, _ := json.Marshal(item)
+		if used+len(b)+1 > 8*1024*1024 {
+			continue
+		}
+		used += len(b) + 1
+		out = append(out, item)
+	}
+	return out, n
+}
+
 // diff reports changes only for paths that are identical in the last two scans (finished changing),
 // and updates base for those paths.
 func diff(base, prev, cur Snap) (ev []Event) {
@@ -110,20 +151,31 @@ func diff(base, prev, cur Snap) (ev []Event) {
 		switch {
 		case renamed && old != p && (n.Dir || base[old].Size == n.Size && base[old].Mod == n.Mod):
 			used[old] = true
-			if moved[filepath.Dir(old)] != filepath.Dir(p) || filepath.Base(old) != filepath.Base(p) {
+			covered := false
+			for o, d := range moved {
+				if strings.HasPrefix(old, o+string(os.PathSeparator)) && p == d+strings.TrimPrefix(old, o) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
 				kind := "move"
 				if filepath.Dir(old) == filepath.Dir(p) {
 					kind = "rename"
 				}
-				ev = append(ev, Event{Kind: kind, Path: p, OldPath: old, fid: n.ID})
+				e := Event{Kind: kind, Path: p, OldPath: old, fid: n.ID, Folder: n.Dir, PreviewKey: previewKey(p, n)}
+				if n.Dir {
+					e.Contents, e.ContentsCount = folderEntries(base, old)
+				}
+				ev = append(ev, e)
 			}
 			if n.Dir {
 				moved[old] = p
 			}
 		case !existed:
-			ev = append(ev, Event{Kind: "create", Path: p, fid: n.ID})
+			ev = append(ev, Event{Kind: "create", Path: p, fid: n.ID, Folder: n.Dir, PreviewKey: previewKey(p, n)})
 		case !n.Dir: // includes "safe save" (new file swapped in under the same name): the user saved it
-			ev = append(ev, Event{Kind: "modify", Path: p, fid: n.ID})
+			ev = append(ev, Event{Kind: "modify", Path: p, fid: n.ID, PreviewKey: previewKey(p, n)})
 		}
 	}
 	// children of a renamed folder are not reported one by one
@@ -138,8 +190,17 @@ func diff(base, prev, cur Snap) (ev []Event) {
 	for p := range base {
 		if _, ok := cur[p]; !ok && stable(p) {
 			if !used[p] && !child(p) {
-				ev = append(ev, Event{Kind: "delete", Path: p, fid: base[p].ID})
+				m := base[p]
+				e := Event{Kind: "delete", Path: p, fid: m.ID, Folder: m.Dir, PreviewKey: previewKey(p, m)}
+				if m.Dir {
+					e.Contents, e.ContentsCount = folderEntries(base, p)
+				}
+				ev = append(ev, e)
 			}
+		}
+	}
+	for p := range base {
+		if _, ok := cur[p]; !ok && stable(p) {
 			delete(base, p)
 		}
 	}

@@ -138,7 +138,7 @@ func TestManager(t *testing.T) {
 	rq.AddCookie(ck)
 	rw := httptest.NewRecorder()
 	s.handler().ServeHTTP(rw, rq)
-	if rw.Code != 403 {
+	if rw.Code != 401 {
 		t.Fatalf("phone could manage: %d", rw.Code)
 	}
 	c.do("POST", "/api/settings", `{"RemoteManage":true}`, pa, ck)

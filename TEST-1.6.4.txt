@@ -1,0 +1,8 @@
+=== RUN   TestPreviewPressure164
+    preview_pressure_test.go:127: 4800 events and 4320 late JPEGs (7065 bytes each), 20 clients at 20 events / 18 previews per second each; all persisted
+--- PASS: TestPreviewPressure164 (13.28s)
+=== RUN   TestNativePreviewPool164
+    preview_pressure_test.go:187: 72 distinct 3000x2000 JPG/JPEG/PNG files generated using 2 workers in 7.379411722s (9.76 previews/sec)
+--- PASS: TestNativePreviewPool164 (8.36s)
+PASS
+ok  	printaudit	21.652s

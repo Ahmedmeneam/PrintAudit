@@ -102,6 +102,8 @@ auditpol /restore /file:$env:PA_BACKUP | Out-Null`, "PA_FOLDER="+c.Folder, "PA_B
 		}
 		os.Remove(filepath.Join(dir, "snapshot.json"))
 		os.Remove(filepath.Join(dir, "queue.json"))
+		os.Remove(filepath.Join(dir, "preview-queue.json"))
+		os.RemoveAll(filepath.Join(dir, "queue-v163"))
 		os.RemoveAll(filepath.Join(dir, "thumbs"))
 		return os.Remove(cfgPath)
 	case "run":
@@ -113,11 +115,14 @@ auditpol /restore /file:$env:PA_BACKUP | Out-Null`, "PA_FOLDER="+c.Folder, "PA_B
 	return nil
 }
 
-func runAgent(c agentCfg, dir string) {
+func runAgentPolling(c agentCfg, dir string) {
 	snapPath, qPath := filepath.Join(dir, "snapshot.json"), filepath.Join(dir, "queue.json")
 	var base, prev Snap
-	var queue []Event
+	var queue, late []Event
+	latePath := filepath.Join(dir, "preview-queue.json")
+	load(latePath, &late)
 	load(qPath, &queue)
+	host, _ := os.Hostname()
 	if load(snapPath, &base) != nil {
 		for base == nil {
 			if s, err := scan(c.Folder, nil); err == nil {
@@ -140,7 +145,9 @@ func runAgent(c agentCfg, dir string) {
 	var old []thumbJob // a private copy: the loop below changes base while this runs
 	for p, m := range base {
 		if !m.Dir {
-			old = append(old, thumbJob{p, m.ID, false})
+			if key := previewKey(p, m); key != "" {
+				old = append(old, thumbJob{path: p, fid: key})
+			}
 		}
 	}
 	go func() { // existing files get their preview slowly, in the background
@@ -150,6 +157,9 @@ func runAgent(c agentCfg, dir string) {
 		}
 	}()
 	var nextTry time.Time
+	retryCursor := 0
+	lateClient := pinned(c.Pin, nil)
+	lateClient.Timeout = 5 * time.Second
 	var fails, acks int
 	wasDown := true
 	time.Sleep(time.Duration(rand.Intn(5000)) * time.Millisecond)
@@ -169,14 +179,10 @@ func runAgent(c agentCfg, dir string) {
 					if e.Source == "" {
 						e.Source, e.SourceHost, e.Certainty = au.source(e.Path, e.OldPath)
 					}
-					if e.Kind == "delete" && e.fid != "" {
-						if _, err := os.Stat(th.file(e.fid)); err == nil {
-							e.TF = e.fid
-						}
-					} else if e.Kind != "denied" && e.Kind != "tamper" {
-						if st, err := os.Stat(e.Path); err == nil && !st.IsDir() && e.fid != "" {
-							e.TF = e.fid
-							th.add(e.Path, e.fid, e.Kind == "create" || e.Kind == "modify")
+					if e.PreviewKey != "" {
+						e.TF = e.PreviewKey
+						if e.Kind != "delete" {
+							th.add(e.Path, e.TF, false)
 						}
 					}
 				}
@@ -190,15 +196,68 @@ func runAgent(c agentCfg, dir string) {
 			if n > 0 && n%3600 == 0 { // hourly: put auditing back if someone switched it off, tidy previews
 				ps(applyAudit, "PA_FOLDER="+c.Folder)
 				live := map[string]bool{}
-				for _, m := range base {
-					live[m.ID] = true
+				for p, m := range base {
+					if key := previewKey(p, m); key != "" {
+						live[key] = true
+					}
 				}
-				th.prune(live, queue)
+				th.prune(live, append(append([]Event(nil), queue...), late...))
 			}
 		}
+		// Refresh a few missing preview jobs in the background. Do not delay event delivery.
+		if n%30 == 0 && th.on.Load() && len(late) > 0 {
+			count := min(len(late), 100)
+			for i := 0; i < count; i++ {
+				e := late[(retryCursor+i)%len(late)]
+				if m, ok := base[e.Path]; ok && previewKey(e.Path, m) == e.TF && m.Size <= th.maxMB.Load()<<20 {
+					th.add(e.Path, e.TF, false)
+				}
+			}
+			retryCursor = (retryCursor + count) % len(late)
+		}
+		if n%10 == 0 && len(late) > 0 && th.on.Load() && time.Now().After(nextTry) && len(queue) == 0 {
+			var pending, send []Event
+			for _, e := range late {
+				if time.Now().Unix()-e.Time > 86400 {
+					continue
+				}
+				if len(send) < 25 {
+					if b, err := os.ReadFile(th.file(e.TF)); err == nil && validJPEG(b) {
+						e.Thumb = base64.StdEncoding.EncodeToString(b)
+						send = append(send, e)
+						continue
+					}
+				}
+				pending = append(pending, e)
+			}
+			if len(send) > 0 {
+				b, _ := json.Marshal(send)
+				req, err := http.NewRequest("POST", c.Server+"/api/events", bytes.NewReader(b))
+				if err == nil {
+					req.Header.Set("Authorization", "Bearer "+c.Token)
+					req.Header.Set("X-Device", c.DeviceID)
+					req.Header.Set("X-PA-Host", host)
+					if res, err := lateClient.Do(req); err == nil {
+						res.Body.Close()
+						if res.StatusCode != 200 {
+							pending = append(pending, send...)
+						}
+					} else {
+						pending = append(pending, send...)
+					}
+				} else {
+					pending = append(pending, send...)
+				}
+			}
+			for i := range pending {
+				pending[i].Thumb = ""
+			}
+			late = pending
+			save(latePath, late)
+		}
 		if (len(queue) > 0 || n%30 == 0) && time.Now().After(nextTry) { // empty batch = heartbeat
-			k := 0 // oldest first; a brand new event waits a few seconds for its picture
-			for k < min(len(queue), 50) && th.ready(queue[k], time.Now().Unix()) {
+			k := 0 // oldest first; previews never delay the event
+			for k < min(len(queue), 50) {
 				k++
 			}
 			if k == 0 && len(queue) > 0 && n%30 != 0 {
@@ -212,8 +271,8 @@ func runAgent(c agentCfg, dir string) {
 			out := make([]Event, len(batch))
 			for i, e := range batch {
 				out[i] = e
-				if e.TF != "" {
-					if b, err := os.ReadFile(th.file(e.TF)); err == nil && len(b) <= 150000 {
+				if e.TF != "" && th.on.Load() {
+					if b, err := os.ReadFile(th.file(e.TF)); err == nil && validJPEG(b) {
 						out[i].Thumb = base64.StdEncoding.EncodeToString(b)
 					}
 				}
@@ -225,6 +284,7 @@ func runAgent(c agentCfg, dir string) {
 			}
 			req.Header.Set("Authorization", "Bearer "+c.Token)
 			req.Header.Set("X-Device", c.DeviceID)
+			req.Header.Set("X-PA-Host", host)
 			status, retry := 0, 0
 			var reply struct {
 				Preview bool
@@ -244,10 +304,15 @@ func runAgent(c agentCfg, dir string) {
 			switch {
 			case status == 200:
 				for _, e := range batch {
-					if e.TF != "" && e.Kind == "delete" {
-						os.Remove(th.file(e.TF))
+					if e.PreviewKey != "" && th.on.Load() && retryPreviewType(e.Path) {
+						if _, err := os.Stat(th.file(e.TF)); err != nil {
+							if len(late) < 20000 {
+								late = append(late, e)
+							}
+						}
 					}
 				}
+				save(latePath, late)
 				queue, fails = queue[len(batch):], 0
 				if acks++; len(queue) == 0 || acks%10 == 0 { // a crash only means a re-send, which the manager ignores
 					save(qPath, queue)
@@ -314,6 +379,7 @@ type record struct {
 	path, source, host, key string
 	mask                    uint32
 	failed                  bool
+	process, pid, logon     string
 }
 type logon struct{ ip, host string }
 type audit struct {
@@ -357,7 +423,9 @@ type xev struct {
 }
 
 func query(q string) []xev {
-	cmd := exec.Command("wevtutil", "qe", "Security", "/q:"+q, "/f:xml", "/uni:true")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "wevtutil", "qe", "Security", "/q:"+q, "/f:xml", "/uni:true")
 	hide(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -393,7 +461,7 @@ func (a *audit) read() {
 			continue
 		}
 		p, r := d["ObjectName"], x.System.Record
-		if a.seen[r] || !strings.HasPrefix(strings.ToLower(p), a.folder) {
+		if a.seen[r] || !inAuditFolder(p, a.folder) {
 			continue
 		}
 		a.seen[r] = true
@@ -413,7 +481,7 @@ func (a *audit) read() {
 		var m uint32
 		fmt.Sscanf(d["AccessMask"], "0x%x", &m)
 		at, _ := time.Parse(time.RFC3339Nano, x.System.Created.At)
-		a.recs = append(a.recs, record{at, p, src, host, p + src, m, failed})
+		a.recs = append(a.recs, record{at: at, path: p, source: src, host: host, key: p + src, mask: m, failed: failed, process: d["ProcessName"], pid: d["ProcessId"], logon: d["SubjectLogonId"]})
 	}
 	for _, x := range query("*[System[EventID=1102 and TimeCreated[timediff(@SystemTime)<=120000]]]") {
 		if !a.seen["t"+x.System.Record] {
@@ -500,7 +568,7 @@ var reported = map[string]time.Time{}
 func (a *audit) denied() (ev []Event) {
 	ev, a.tamper = a.tamper, nil
 	for _, r := range a.recs {
-		if r.failed && r.mask&0x10040 != 0 && !noise(filepath.Base(r.path)) && time.Since(reported[r.key]) > time.Minute {
+		if r.failed && deleteOnly(r.mask) && !noise(filepath.Base(r.path)) && time.Since(reported[r.key]) > time.Minute {
 			reported[r.key] = time.Now()
 			c, h := "Verified", r.host
 			if r.source == "" {
@@ -520,4 +588,17 @@ func parentOf(p string) string {
 		return p[:i]
 	}
 	return ""
+}
+
+// A denied handle request with unrelated access rights does not prove a delete attempt.
+func deleteOnly(mask uint32) bool {
+	const deleteRights uint32 = 0x10040
+	const neutral uint32 = 0x120080 // synchronize, read control, read attributes
+	return mask&deleteRights != 0 && mask & ^(deleteRights|neutral) == 0
+}
+
+func inAuditFolder(p, root string) bool {
+	p = strings.ToLower(strings.ReplaceAll(p, "/", `\`))
+	root = strings.TrimRight(strings.ToLower(strings.ReplaceAll(root, "/", `\`)), `\`)
+	return p == root || strings.HasPrefix(p, root+`\`)
 }

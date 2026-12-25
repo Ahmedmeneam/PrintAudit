@@ -12,17 +12,28 @@ import (
 	"time"
 )
 
+type FolderEntry struct {
+	Path string
+	Size int64
+	Dir  bool `json:",omitempty"`
+}
+
 type Event struct {
 	ID, Device, Kind, Path, OldPath, Source, Certainty, Prev, Hash string
 	Time, Received                                                 int64
-	SourceHost                                                     string `json:",omitempty"`
-	TF                                                             string `json:",omitempty"` // agent only: preview cache file of a deleted file
-	Thumb                                                          string `json:",omitempty"` // agent to manager: base64 JPEG, never stored in the event
-	HasThumb                                                       bool   `json:",omitempty"`
+	SourceHost                                                     string        `json:",omitempty"`
+	TF                                                             string        `json:",omitempty"` // agent only: preview cache file of a deleted file
+	Thumb                                                          string        `json:",omitempty"` // agent to manager: base64 JPEG, never stored in the event
+	HasThumb                                                       bool          `json:",omitempty"`
+	Contents                                                       []FolderEntry `json:",omitempty"`
+	ContentsCount                                                  int           `json:",omitempty"`
+	Folder                                                         bool          `json:",omitempty"`
+	PreviewKey                                                     string        `json:",omitempty"`
+	SourceAgent                                                    string        `json:",omitempty"`
 	fid                                                            string
 }
 
-const version = "1.6"
+const version = "1.6.4"
 
 var errRepair = errors.New("needs re-pairing")
 

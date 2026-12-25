@@ -15,3 +15,5 @@ func fileID(p string) string {
 	}
 	return fmt.Sprint(i.Sys().(*syscall.Stat_t).Ino)
 }
+
+func fileBeingWritten(p string) bool { return false }

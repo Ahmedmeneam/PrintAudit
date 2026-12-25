@@ -127,6 +127,7 @@ func (s *store) signoutH(w http.ResponseWriter, r *http.Request) {
 	c, _ := r.Cookie("pa_session")
 	s.Lock()
 	s.sess = map[string]time.Time{c.Value: s.sess[c.Value]}
+	s.phoneSessions = map[string]phoneSession{}
 	s.Unlock()
 	s.audit(ipOf(r), "signout_all", "")
 	reply(w, 200, map[string]bool{"ok": true})
@@ -175,9 +176,11 @@ func (s *store) resetH(w http.ResponseWriter, r *http.Request) {
 	os.Remove(filepath.Join(s.dir, "security.jsonl"))
 	s.alock.Unlock()
 	s.cfg = cfg
+	s.phoneSessions = map[string]phoneSession{}
 	s.defaults()
 	// only this window stays signed in, long enough to show the new recovery key
 	c, _ := r.Cookie("pa_session")
+	s.lateThumbs = map[string]bool{}
 	s.events, s.ids, s.sess = nil, map[string]bool{}, map[string]time.Time{c.Value: time.Now().Add(10 * time.Minute)}
 	s.pending, s.pendingTg, s.extra, s.online, s.integrity = nil, nil, nil, map[string]bool{}, ""
 	if s.saveCfg() != nil {

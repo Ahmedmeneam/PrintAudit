@@ -3,9 +3,9 @@ Unicode true
 !include nsDialogs.nsh
 !include LogicLib.nsh
 
-!define VERSION "1.6"
+!define VERSION "1.6.4"
 Name "PrintAudit"
-OutFile "PrintAudit-Setup.exe"
+OutFile "PrintAudit-Setup-1.6.4.exe"
 InstallDir "$PROGRAMFILES64\PrintAudit"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma

@@ -2,9 +2,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/pbkdf2"
+
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +45,10 @@ const (
 
 type Device struct {
 	ID, Name, Color, State, TokenHash, IP, Code string // State: pending, active, archived, removed
+	Host                                        string `json:",omitempty"`
+	AgentVersion                                string `json:",omitempty"`
+	QueueBatches                                int    `json:",omitempty"`
+	PreviewBatches                              int    `json:",omitempty"`
 	CodeExp, Seen                               int64
 }
 type Config struct {
@@ -56,12 +62,15 @@ type Config struct {
 	PreviewOff                                               bool
 	PreviewMaxMB, PurgeDays                                  int
 	Devices                                                  map[string]*Device
+	Phones                                                   map[string]*Phone
+	PhoneLimit                                               int
+	PhoneConfigured                                          bool
 }
 
-var kinds = []string{"create", "modify", "replace", "delete", "rename", "move", "denied", "tamper"}
-var labels = map[string]string{"create": "إنشاء", "modify": "تعديل", "replace": "استبدال", "delete": "حذف", "rename": "إعادة تسمية", "move": "نقل", "denied": "محاولة حذف مرفوضة", "tamper": "العبث بسجل الأمان"}
-var labelsEN = map[string]string{"create": "Created", "modify": "Modified", "replace": "Replaced", "delete": "Deleted", "rename": "Renamed", "move": "Moved", "denied": "Delete denied", "tamper": "Security log tampering"}
-var defColors = map[string]string{"create": "#5fae8e", "modify": "#d4a24c", "replace": "#d98a5c", "delete": "#d9626b", "rename": "#6a9bd6", "move": "#9b86d1", "denied": "#c46aa6", "tamper": "#8b93a0"}
+var kinds = []string{"create", "modify", "replace", "delete", "rename", "move", "denied", "tamper", "gap"}
+var labels = map[string]string{"create": "إنشاء", "modify": "تعديل", "replace": "استبدال", "delete": "حذف", "rename": "إعادة تسمية", "move": "نقل", "denied": "محاولة حذف مرفوضة", "tamper": "العبث بسجل الأمان", "gap": "انقطاع الرصد"}
+var labelsEN = map[string]string{"create": "Created", "modify": "Modified", "replace": "Replaced", "delete": "Deleted", "rename": "Renamed", "move": "Moved", "denied": "Delete denied", "tamper": "Security log tampering", "gap": "Monitoring gap"}
+var defColors = map[string]string{"create": "#5fae8e", "modify": "#d4a24c", "replace": "#d98a5c", "delete": "#d9626b", "rename": "#6a9bd6", "move": "#9b86d1", "denied": "#c46aa6", "tamper": "#8b93a0", "gap": "#dba358"}
 var colorRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 
 type EV struct {
@@ -70,18 +79,25 @@ type EV struct {
 }
 type store struct {
 	sync.Mutex
-	dir, fp   string
-	cfg       Config
-	events    []Event
-	ids       map[string]bool
-	sess      map[string]time.Time
-	fails     map[string][]time.Time
-	pending   []Event
-	pendingTg []Event
-	extra     []string
-	online    map[string]bool
-	integrity string // empty = chain intact
-	alock     sync.Mutex
+	dir, fp       string
+	cfg           Config
+	events        []Event
+	ids           map[string]bool
+	lateThumbs    map[string]bool
+	previewByKey  map[string]string
+	byID          map[string]int
+	indexLen      int
+	indexLast     string
+	secondStats   map[int64]statBucket
+	sess          map[string]time.Time
+	phoneSessions map[string]phoneSession
+	fails         map[string][]time.Time
+	pending       []Event
+	pendingTg     []Event
+	extra         []string
+	online        map[string]bool
+	integrity     string // empty = chain intact
+	alock         sync.Mutex
 }
 
 func eq(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
@@ -90,7 +106,7 @@ func sum(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToSt
 func hashPW(pw string) string {
 	salt := make([]byte, 16)
 	rand.Read(salt)
-	k, _ := pbkdf2.Key(sha256.New, pw, salt, 600000, 32)
+	k := passwordKey(pw, salt)
 	return hex.EncodeToString(salt) + "$" + hex.EncodeToString(k)
 }
 func checkPW(stored, pw string) bool {
@@ -102,7 +118,7 @@ func checkPW(stored, pw string) bool {
 	if err != nil {
 		return false
 	}
-	k, _ := pbkdf2.Key(sha256.New, pw, salt, 600000, 32)
+	k := passwordKey(pw, salt)
 	return eq(hex.EncodeToString(k), p[1])
 }
 
@@ -162,7 +178,7 @@ func openStore(dir string) (*store, error) {
 	if f, err := os.Open(filepath.Join(dir, "events.jsonl")); err == nil {
 		defer f.Close()
 		sc := bufio.NewScanner(f)
-		sc.Buffer(nil, 1<<20)
+		sc.Buffer(nil, 16<<20)
 		for sc.Scan() {
 			var e Event
 			if json.Unmarshal(sc.Bytes(), &e) == nil {
@@ -170,10 +186,25 @@ func openStore(dir string) (*store, error) {
 			}
 		}
 	}
+	s.lateThumbs = map[string]bool{}
+	if entries, err := os.ReadDir(filepath.Join(s.dir, "thumbs")); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".jpg") {
+				s.lateThumbs[strings.TrimSuffix(ent.Name(), ".jpg")] = true
+			}
+		}
+	}
 	s.verify()
 	return s, nil
 }
 func (s *store) defaults() {
+	if s.cfg.Phones == nil {
+		s.cfg.Phones = map[string]*Phone{}
+	}
+	if !s.cfg.PhoneConfigured {
+		s.cfg.PhoneLimit = 3
+		s.cfg.PhoneConfigured = true
+	}
 	if s.cfg.Devices == nil {
 		s.cfg.Devices = map[string]*Device{}
 	}
@@ -181,7 +212,7 @@ func (s *store) defaults() {
 		s.cfg.Colors = map[string]string{}
 	}
 	if s.cfg.Alert == nil {
-		s.cfg.Alert = map[string]bool{"delete": true, "modify": true, "replace": true}
+		s.cfg.Alert = map[string]bool{"delete": true, "modify": true, "replace": true, "gap": true}
 	}
 	if s.cfg.AlertTg == nil {
 		s.cfg.AlertTg = map[string]bool{}
@@ -190,7 +221,7 @@ func (s *store) defaults() {
 		}
 	}
 	if s.cfg.PreviewMaxMB == 0 {
-		s.cfg.PreviewMaxMB = 200
+		s.cfg.PreviewMaxMB = 1024
 	}
 	if s.cfg.RetentionDays == 0 {
 		s.cfg.RetentionDays = 30
@@ -313,7 +344,7 @@ func (s *store) pairH(w http.ResponseWriter, r *http.Request) {
 	reply(w, 403, nil)
 }
 
-var ingestSem = make(chan struct{}, 4) // at most 4 batches handled at once; the rest are told to come back in a moment
+var ingestSem = make(chan struct{}, 20) // at most 4 batches handled at once; the rest are told to come back in a moment
 var idRe = regexp.MustCompile(`^[0-9a-f]{8,32}$`)
 
 func (s *store) thumbPath(id string) string { return filepath.Join(s.dir, "thumbs", id+".jpg") }
@@ -347,6 +378,18 @@ func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.IP, d.Seen = ipOf(r), time.Now().Unix()
+	if h := strings.TrimSpace(r.Header.Get("X-PA-Host")); h != "" && len(h) <= 255 {
+		d.Host = h
+	}
+	if v := r.Header.Get("X-PA-Version"); len(v) > 0 && len(v) <= 32 {
+		d.AgentVersion = v
+		if n, e := strconv.Atoi(r.Header.Get("X-PA-Queue-Batches")); e == nil && n >= 0 {
+			d.QueueBatches = n
+		}
+		if n, e := strconv.Atoi(r.Header.Get("X-PA-Preview-Batches")); e == nil && n >= 0 {
+			d.PreviewBatches = n
+		}
+	}
 	f, err := os.OpenFile(filepath.Join(s.dir, "events.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		reply(w, 500, nil)
@@ -354,19 +397,39 @@ func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	var fresh []Event
+	seenBatch := map[string]bool{}
+	s.ensureEventIndexes()
 	head := s.cfg.Head
 	if head == "" && len(s.events) > 0 {
 		head = s.cfg.Anchor
 	}
 	for _, e := range in {
-		if !idRe.MatchString(e.ID) || s.ids[e.ID] || labels[e.Kind] == "" {
+		if !idRe.MatchString(e.ID) || labels[e.Kind] == "" {
 			continue
 		}
+		if seenBatch[e.ID] {
+			continue
+		}
+		seenBatch[e.ID] = true
+		if s.ids[e.ID] {
+			if !s.indexedLatePreview(d.ID, e) {
+				reply(w, 500, nil)
+				return
+			}
+			continue
+		}
+		if r.Header.Get("X-PA-Preview-Only") == "1" {
+			continue
+		}
+		e.SourceAgent = s.sourceAgent(d.ID, e.Source, e.SourceHost)
 		th := e.Thumb
 		e.Thumb, e.TF, e.HasThumb = "", "", false
 		e.Device, e.Received, e.Prev = d.ID, time.Now().Unix(), head
+		if th == "" && e.Kind == "delete" && e.PreviewKey != "" && !s.cfg.PreviewOff {
+			s.reusePreview(&e)
+		}
 		if th != "" && e.Kind != "denied" && e.Kind != "tamper" && !s.cfg.PreviewOff { // small picture of the file
-			if b, err := base64.StdEncoding.DecodeString(th); err == nil && len(b) > 2 && len(b) <= 150000 && b[0] == 0xff && b[1] == 0xd8 {
+			if b, err := base64.StdEncoding.DecodeString(th); err == nil && validJPEG(b) {
 				os.MkdirAll(filepath.Join(s.dir, "thumbs"), 0700)
 				e.HasThumb = os.WriteFile(s.thumbPath(e.ID), b, 0600) == nil
 			}
@@ -375,18 +438,40 @@ func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 		head = e.Hash
 		fresh = append(fresh, e)
 	}
-	for _, e := range fresh {
-		b, _ := json.Marshal(e)
-		if _, err = f.Write(append(b, '\n')); err != nil {
-			break
-		}
-	}
-	if err != nil || f.Sync() != nil {
+	// Append one batch, roll back an incomplete write before acknowledging.
+	st, statErr := f.Stat()
+	if statErr != nil {
 		reply(w, 500, nil)
 		return
 	}
+	var buf bytes.Buffer
+	for _, e := range fresh {
+		b, er := json.Marshal(e)
+		if er != nil {
+			reply(w, 500, nil)
+			return
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if len(fresh) > 0 {
+		_, err = f.Write(buf.Bytes())
+		if err == nil {
+			err = f.Sync()
+		}
+		if err != nil {
+			if e := f.Truncate(st.Size()); e != nil {
+				s.integrity = "incomplete batch write; check disk"
+			}
+			f.Sync()
+			reply(w, 500, nil)
+			return
+		}
+	}
+
 	for _, e := range fresh {
 		s.events, s.ids[e.ID] = append(s.events, e), true
+		s.indexEvent(e, len(s.events)-1)
 		if s.cfg.Alert[e.Kind] {
 			s.pending = append(s.pending, e)
 		}
@@ -397,7 +482,10 @@ func (s *store) ingest(w http.ResponseWriter, r *http.Request) {
 	if len(fresh) > 0 {
 		s.cfg.Head = head
 	}
-	s.saveCfg()
+	if err := s.saveCfg(); err != nil {
+		reply(w, 500, nil)
+		return
+	}
 	reply(w, 200, map[string]any{"accepted": len(fresh), "preview": !s.cfg.PreviewOff, "maxMB": s.cfg.PreviewMaxMB})
 }
 
@@ -410,6 +498,9 @@ func (s *store) session(r *http.Request) bool {
 	}
 	s.Lock()
 	defer s.Unlock()
+	if r.TLS != nil {
+		return s.phoneForLocked(r) != nil
+	}
 	exp, ok := s.sess[c.Value]
 	if ok && time.Now().After(exp) {
 		delete(s.sess, c.Value)
@@ -431,6 +522,10 @@ func (s *store) loginH(w http.ResponseWriter, r *http.Request) {
 		reply(w, 400, nil)
 		return
 	}
+	if r.TLS != nil {
+		s.phoneLogin(w, r, in.Password)
+		return
+	}
 	s.Lock()
 	ip := ipOf(r)
 	if s.blocked("login"+ip, 5, time.Minute) {
@@ -449,6 +544,7 @@ func (s *store) loginH(w http.ResponseWriter, r *http.Request) {
 			newKey = token(16)
 			s.cfg.PassHash, s.cfg.RecoveryHash, ok = hashPW(in.New), hashPW(newKey), true
 			s.sess = map[string]time.Time{}
+			s.phoneSessions = map[string]phoneSession{}
 			s.saveCfg()
 			s.audit(ip, "password_reset", "")
 		}
@@ -471,16 +567,18 @@ func (s *store) loginH(w http.ResponseWriter, r *http.Request) {
 
 // filter applies the dashboard/export filters; perDevice caps rows per device (0 = no cap).
 func (s *store) filter(q url.Values, perDevice, max int) []EV {
-	dev, kind, text := q.Get("device"), q.Get("kind"), strings.ToLower(q.Get("q"))
+	dev, text := q.Get("device"), strings.ToLower(q.Get("q"))
+	selected := map[string]bool{}
+	for _, v := range q["kind"] {
+		for _, k := range strings.Split(v, ",") {
+			if k != "" {
+				selected[k] = true
+			}
+		}
+	}
 	var from, to int64 = 0, 1 << 62
 	fmt.Sscan(q.Get("from"), &from)
 	fmt.Sscan(q.Get("to"), &to)
-	byIP := map[string]string{}
-	for _, d := range s.cfg.Devices {
-		if d.IP != "" && d.State != "removed" {
-			byIP[d.IP] = d.Name
-		}
-	}
 	out, per := []EV{}, map[string]int{}
 	for i := len(s.events) - 1; i >= 0 && len(out) < max; i-- {
 		e := s.events[i]
@@ -488,7 +586,7 @@ func (s *store) filter(q url.Values, perDevice, max int) []EV {
 		if d == nil || d.State == "removed" || d.State == "archived" && dev != d.ID || dev != "" && e.Device != dev || e.Time < from || e.Time >= to || perDevice > 0 && per[e.Device] >= perDevice {
 			continue
 		}
-		if kind == "alerts" && !s.cfg.Alert[e.Kind] || kind != "" && kind != "alerts" && e.Kind != kind {
+		if len(selected) > 0 && !selected[e.Kind] && !(selected["alerts"] && s.cfg.Alert[e.Kind]) {
 			continue
 		}
 		if text != "" && !strings.Contains(strings.ToLower(e.Path+" "+e.OldPath), text) {
@@ -496,8 +594,18 @@ func (s *store) filter(q url.Values, perDevice, max int) []EV {
 		}
 		per[e.Device]++
 		src := e.Source
-		if n, ok := byIP[src]; ok {
-			src = n
+		aid := e.SourceAgent
+		if aid == "" {
+			aid = s.sourceAgent(e.Device, e.Source, e.SourceHost)
+		}
+		if d := s.cfg.Devices[aid]; d != nil && d.Name != "" {
+			src = d.Name
+		}
+		if src == "" {
+			src = e.SourceHost
+		}
+		if !e.HasThumb && e.PreviewKey != "" {
+			e.HasThumb = s.lateThumbs[e.ID]
 		}
 		out = append(out, EV{e, src})
 	}
@@ -514,12 +622,24 @@ func (s *store) fullCode(d *Device) string {
 
 func (s *store) data(w http.ResponseWriter, r *http.Request) {
 	s.Lock()
-	defer s.Unlock()
 	now := time.Now().Unix()
+	perms := map[string]bool{}
+	for _, k := range phonePermissions {
+		perms[k] = s.phoneCanLocked(r, k)
+	}
+	if p := s.phoneForLocked(r); p != nil {
+		p.Seen = now
+	}
+	q := r.URL.Query()
+	if !perms["filter"] {
+		q = url.Values{}
+	}
 	type dv struct {
 		ID, Name, Color, State, Code string
 		Online                       bool
 		Seen, CodeExp                int64
+		AgentVersion                 string
+		QueueBatches, PreviewBatches int
 	}
 	ds, online := []dv{}, 0
 	for _, d := range s.cfg.Devices {
@@ -530,27 +650,62 @@ func (s *store) data(w http.ResponseWriter, r *http.Request) {
 		if on {
 			online++
 		}
-		ds = append(ds, dv{d.ID, d.Name, d.Color, d.State, s.fullCode(d), on, d.Seen, d.CodeExp})
+		code := ""
+		if perms["device_add"] || perms["device_edit"] {
+			code = s.fullCode(d)
+		}
+		ds = append(ds, dv{d.ID, d.Name, d.Color, d.State, code, on, d.Seen, d.CodeExp, d.AgentVersion, d.QueueBatches, d.PreviewBatches})
 	}
 	sort.Slice(ds, func(i, j int) bool { return ds[i].Name < ds[j].Name })
-	var day, dels int
-	hours := make([]int, 24) // oldest first
-	// events are stored in arrival order: ones queued while the manager was off arrive late with an old Time
-	for i := len(s.events) - 1; i >= 0 && now-max(s.events[i].Received, s.events[i].Time) < 86400; i-- {
-		age := max(now-s.events[i].Time, 0)
-		if age >= 86400 {
-			continue
+	day, dels, hours := s.dayStats(now)
+	events, recent := []EV{}, []EV{}
+	if perms["operations"] {
+		events = s.filter(q, 200, 5000)
+		recent = s.filter(url.Values{"kind": {"alerts"}}, 0, 20)
+	}
+	if !perms["previews"] {
+		for i := range events {
+			events[i].HasThumb = false
 		}
-		hours[23-age/3600]++
-		day++
-		if s.events[i].Kind == "delete" {
-			dels++
+		for i := range recent {
+			recent[i].HasThumb = false
 		}
 	}
-	reply(w, 200, map[string]any{"devices": ds, "events": s.filter(r.URL.Query(), 200, 5000), "now": now, "kinds": kinds,
-		"colors": s.colors(), "alert": s.cfg.Alert, "retention": s.cfg.RetentionDays, "telegram": s.cfg.TgToken != "", "tgChat": s.cfg.TgChat, "local": r.TLS == nil,
-		"offlineAlert": s.cfg.OfflineAlert, "alertTg": s.cfg.AlertTg, "preview": !s.cfg.PreviewOff, "previewMaxMB": s.cfg.PreviewMaxMB, "purgeDays": s.cfg.PurgeDays, "remoteManage": s.cfg.RemoteManage, "readonly": r.TLS != nil && !s.cfg.RemoteManage, "recent": s.filter(url.Values{"kind": {"alerts"}}, 0, 20), "lan": lanIPs(), "integrity": s.integrity, "lang": s.cfg.Lang,
-		"stats": map[string]any{"online": online, "events24": day, "deletes24": dels, "hours": hours}})
+	if !perms["dashboard"] {
+		day, dels = 0, 0
+		hours = make([]int, 24)
+	}
+	readonly := true
+	for _, k := range []string{"device_add", "device_edit", "device_remove", "settings", "notifications", "telegram", "purge", "password"} {
+		if perms[k] {
+			readonly = false
+		}
+	}
+	chat := ""
+	if perms["telegram"] {
+		chat = s.cfg.TgChat
+	}
+	for i := range events {
+		events[i].Contents = nil
+	}
+	for i := range recent {
+		recent[i].Contents = nil
+	}
+	// Copy mutable configuration maps before unlocking.
+	alert := map[string]bool{}
+	for k, v := range s.cfg.Alert {
+		alert[k] = v
+	}
+	alertTg := map[string]bool{}
+	for k, v := range s.cfg.AlertTg {
+		alertTg[k] = v
+	}
+	result := map[string]any{"permissions": perms, "devices": ds, "events": events, "now": now, "kinds": kinds,
+		"colors": s.colors(), "alert": alert, "retention": s.cfg.RetentionDays, "telegram": s.cfg.TgToken != "", "tgChat": chat, "local": r.TLS == nil,
+		"offlineAlert": s.cfg.OfflineAlert, "alertTg": alertTg, "preview": !s.cfg.PreviewOff, "previewMaxMB": s.cfg.PreviewMaxMB, "purgeDays": s.cfg.PurgeDays, "remoteManage": s.cfg.RemoteManage, "readonly": readonly, "recent": recent, "lan": lanIPs(), "tailscale": tailscaleIP(), "integrity": s.integrity, "lang": s.cfg.Lang,
+		"stats": map[string]any{"online": online, "events24": day, "deletes24": dels, "hours": hours}}
+	s.Unlock()
+	reply(w, 200, result)
 }
 func (s *store) colors() map[string]string {
 	m := map[string]string{}
@@ -565,7 +720,11 @@ func (s *store) colors() map[string]string {
 
 func (s *store) export(w http.ResponseWriter, r *http.Request) {
 	s.Lock()
-	evs := s.filter(r.URL.Query(), 0, 100000)
+	q := r.URL.Query()
+	if !s.phoneCanLocked(r, "filter") {
+		q = url.Values{}
+	}
+	evs := s.filter(q, 0, 100000)
 	names := map[string]string{}
 	for id, d := range s.cfg.Devices {
 		names[id] = d.Name
@@ -724,6 +883,7 @@ func (s *store) settingsH(w http.ResponseWriter, r *http.Request) {
 			}
 			s.cfg.PassHash = hashPW(in.NewPass)
 			keep, _ := r.Cookie("pa_session")
+			s.phoneSessions = map[string]phoneSession{}
 			for k := range s.sess { // other sessions are signed out
 				if keep == nil || k != keep.Value {
 					delete(s.sess, k)
@@ -776,7 +936,7 @@ func (s *store) brandH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Lock()
-	ro := r.TLS != nil && !s.cfg.RemoteManage
+	ro := r.TLS != nil && !s.phoneCanLocked(r, "settings")
 	s.Unlock()
 	if ro {
 		errc(w, 403, "read_only")
@@ -833,18 +993,8 @@ func (s *store) handler() http.Handler {
 			h(w, r)
 		}
 	}
-	mgmt := func(h http.HandlerFunc) http.HandlerFunc { // phone/remote sessions are view-only unless the manager allows otherwise
-		return guard(func(w http.ResponseWriter, r *http.Request) {
-			s.Lock()
-			ro := r.Method == "POST" && r.TLS != nil && !s.cfg.RemoteManage
-			s.Unlock()
-			if ro {
-				errc(w, 403, "read_only")
-				return
-			}
-			h(w, r)
-		})
-	}
+	mgmt := guard
+	m.HandleFunc("/api/phones", guard(s.phonesH))
 	m.HandleFunc("/api/testnotify", mgmt(func(w http.ResponseWriter, r *http.Request) {
 		s.Lock()
 		s.extra = append(s.extra, map[string]string{"ar": "إشعار تجريبي من PrintAudit", "en": "PrintAudit test notification"}[s.cfg.Lang])
@@ -852,6 +1002,7 @@ func (s *store) handler() http.Handler {
 		reply(w, 200, map[string]bool{"ok": true})
 	}))
 	m.HandleFunc("/api/data", guard(s.data))
+	m.HandleFunc("/api/eventcontents", guard(s.eventContents))
 	m.HandleFunc("/api/tg", mgmt(s.tgH))
 	m.HandleFunc("/api/reset", guard(s.resetH))
 	m.HandleFunc("/api/signout-all", mgmt(s.signoutH))
@@ -897,6 +1048,7 @@ func (s *store) handler() http.Handler {
 		if c, err := r.Cookie("pa_session"); err == nil {
 			s.Lock()
 			delete(s.sess, c.Value)
+			delete(s.phoneSessions, c.Value)
 			s.Unlock()
 		}
 		s.audit(ipOf(r), "logout", "")
@@ -912,8 +1064,8 @@ func (s *store) handler() http.Handler {
 	m.HandleFunc("/login", file("login.html", "text/html; charset=utf-8"))
 	m.HandleFunc("/app.js", file("app.js", "text/javascript; charset=utf-8"))
 	m.HandleFunc("/style.css", file("style.css", "text/css; charset=utf-8"))
-	m.HandleFunc("/icon-192.png", file("icon-192.png", "image/png"))
-	m.HandleFunc("/icon-512.png", file("icon-512.png", "image/png"))
+	m.HandleFunc("/icon-192.png", s.iconH(192))
+	m.HandleFunc("/icon-512.png", s.iconH(512))
 	m.HandleFunc("/logo", func(w http.ResponseWriter, r *http.Request) {
 		b, err := os.ReadFile(filepath.Join(s.dir, "logo.png"))
 		if err != nil {
@@ -942,6 +1094,9 @@ func (s *store) handler() http.Handler {
 		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		if r.TLS != nil {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		if !s.phoneRoute(w, r) {
+			return
 		}
 		m.ServeHTTP(w, r)
 	})
@@ -992,13 +1147,7 @@ func (s *store) archive() {
 			return
 		}
 	}
-	var buf []byte
-	for _, e := range keep {
-		b, _ := json.Marshal(e)
-		buf = append(buf, append(b, '\n')...)
-	}
-	p := filepath.Join(s.dir, "events.jsonl")
-	if os.WriteFile(p+".tmp", buf, 0600) == nil && os.Rename(p+".tmp", p) == nil {
+	if s.writeEvents(keep) {
 		s.events = keep
 		for i := len(old) - 1; i >= 0; i-- {
 			if old[i].Hash != "" {
@@ -1181,7 +1330,13 @@ func openUI() error {
 	} {
 		if _, err := os.Stat(p); err == nil {
 			profile := filepath.Join(os.Getenv("LOCALAPPDATA"), "PrintAudit", "ui")
-			return exec.Command(p, "--app="+addr, "--user-data-dir="+profile, "--start-maximized", "--autoplay-policy=no-user-gesture-required", "--no-first-run", "--no-default-browser-check").Start()
+			os.MkdirAll(profile, 0700)
+			c := exec.Command(p, "--app="+addr, "--user-data-dir="+profile, "--start-maximized", "--autoplay-policy=no-user-gesture-required", "--no-first-run", "--no-default-browser-check")
+			if e := c.Start(); e != nil {
+				return e
+			}
+			launchBrandWindow(c.Process.Pid, profile)
+			return nil
 		}
 	}
 	return ps(`Start-Process 'http://localhost:8081/'`)
@@ -1202,13 +1357,25 @@ func dirSize(dir string) (bytes, files int64) {
 
 // writeEvents replaces the live log with keep (atomically).
 func (s *store) writeEvents(keep []Event) bool {
-	var buf []byte
-	for _, e := range keep {
-		b, _ := json.Marshal(e)
-		buf = append(buf, append(b, '\n')...)
-	}
 	p := filepath.Join(s.dir, "events.jsonl")
-	return os.WriteFile(p+".tmp", buf, 0600) == nil && os.Rename(p+".tmp", p) == nil
+	f, err := os.OpenFile(p+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return false
+	}
+	bw := bufio.NewWriterSize(f, 256<<10)
+	enc := json.NewEncoder(bw)
+	for _, e := range keep {
+		if err = enc.Encode(e); err != nil {
+			f.Close()
+			return false
+		}
+	}
+	err = bw.Flush()
+	if err == nil {
+		err = f.Sync()
+	}
+	ce := f.Close()
+	return err == nil && ce == nil && os.Rename(p+".tmp", p) == nil
 }
 
 // purge permanently removes operations received before cut (and their previews), from the live log and whole archive months.
@@ -1224,9 +1391,8 @@ func (s *store) purge(cut int64) int {
 	}
 	n := len(gone)
 	for _, e := range gone {
-		if e.HasThumb {
-			os.Remove(s.thumbPath(e.ID))
-		}
+		os.Remove(s.thumbPath(e.ID))
+		delete(s.lateThumbs, e.ID)
 	}
 	if n > 0 && s.writeEvents(keep) {
 		s.events = keep
@@ -1247,14 +1413,13 @@ func (s *store) purge(cut int64) int {
 		p := filepath.Join(s.dir, "archive", f.Name())
 		if fh, err := os.Open(p); err == nil {
 			sc := bufio.NewScanner(fh)
-			sc.Buffer(nil, 1<<20)
+			sc.Buffer(nil, 16<<20)
 			for sc.Scan() {
 				var e Event
 				if json.Unmarshal(sc.Bytes(), &e) == nil {
 					n++
-					if e.HasThumb {
-						os.Remove(s.thumbPath(e.ID))
-					}
+					os.Remove(s.thumbPath(e.ID))
+					delete(s.lateThumbs, e.ID)
 				}
 			}
 			fh.Close()

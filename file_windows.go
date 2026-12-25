@@ -22,3 +22,16 @@ func fileID(p string) string {
 	}
 	return fmt.Sprintf("%d-%d", i.FileIndexHigh, i.FileIndexLow)
 }
+
+func fileBeingWritten(p string) bool {
+	n, err := syscall.UTF16PtrFromString(p)
+	if err != nil {
+		return false
+	}
+	h, err := syscall.CreateFile(n, 0x80, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_DELETE, nil, syscall.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		return err == syscall.Errno(32)
+	}
+	syscall.CloseHandle(h)
+	return false
+}
